@@ -1,0 +1,219 @@
+//@version=5
+strategy("Defense Shield Strategy", overlay=true, default_qty_type=strategy.percent_of_equity, default_qty_value=100, initial_capital=10000, commission_type=strategy.commission.percent, commission_value=0.1, process_orders_on_close=true)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          DEFENSE SHIELD - 하락 방어 전략
+// 5중 방어 체계:
+// 1. 장기 추세 레짐 (200 SMA / Death Cross)
+// 2. 채널 하단 이탈 (Donchian Breakdown)
+// 3. 변동성 레짐 (ATR 급등)
+// 4. SuperTrend 반전 탐지
+// 5. 계단식 리스크 축소 (진입중지 → 비중축소 → 전량청산)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// === Regime Filter (레짐 필터) ===
+smaLen      = input.int(200, "Long SMA", group="Regime")
+emaFast     = input.int(50, "Fast EMA (Death Cross)", group="Regime")
+emaSlow     = input.int(200, "Slow EMA (Death Cross)", group="Regime")
+
+// === Donchian Breakdown ===
+donchianLen = input.int(20, "Donchian Length", group="Breakdown")
+
+// === Volatility Regime ===
+atrLen      = input.int(14, "ATR Length", group="Volatility")
+atrMaLen    = input.int(50, "ATR MA Length", group="Volatility")
+volSpikeMult = input.float(1.5, "Vol Spike Multiplier", group="Volatility")
+
+// === SuperTrend ===
+stLen       = input.int(10, "SuperTrend Length", group="SuperTrend")
+stMult      = input.float(3.0, "SuperTrend Multiplier", group="SuperTrend")
+
+// === Defense Levels ===
+defenseLevel1 = input.int(1, "Level 1: 신규진입 중지", group="Defense")
+defenseLevel2 = input.int(2, "Level 2: 50% 청산", group="Defense")
+defenseLevel3 = input.int(3, "Level 3: 전량 청산", group="Defense")
+
+// === Normal Trading ===
+riskPercent = input.float(2.0, "Risk %", group="Risk")
+slMult      = input.float(2.0, "Stop Loss ATR x", group="Risk")
+tpMult      = input.float(3.0, "Take Profit ATR x", group="Risk")
+
+showSignals = input.bool(true, "Show Defense Signals", group="Display")
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          CORE CALCULATIONS
+// ═══════════════════════════════════════════════════════════════════════════
+
+// 1. 장기 추세 레짐
+sma200 = ta.sma(close, smaLen)
+ema50 = ta.ema(close, emaFast)
+ema200 = ta.ema(close, emaSlow)
+
+belowSMA200 = close < sma200
+deathCross = ta.crossunder(ema50, ema200)
+deathCrossActive = ema50 < ema200
+
+// 2. Donchian Breakdown
+donchianLow = ta.lowest(low, donchianLen)
+donchianHigh = ta.highest(high, donchianLen)
+breakdown = close < donchianLow[1]
+
+// 3. 변동성 레짐 (ATR 급등)
+atr = ta.atr(atrLen)
+atrMA = ta.sma(atr, atrMaLen)
+volSpike = atr > atrMA * volSpikeMult
+
+// 4. SuperTrend
+[supertrend, direction] = ta.supertrend(stMult, stLen)
+stBearish = direction > 0  // 1 = bearish, -1 = bullish
+stFlipBear = ta.crossover(direction, 0)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          DEFENSE LEVEL CALCULATION
+// ═══════════════════════════════════════════════════════════════════════════
+
+// 각 위험 신호 카운트
+riskCount = 0
+riskCount := (belowSMA200 ? 1 : 0) + (deathCrossActive ? 1 : 0) + (breakdown ? 1 : 0) + (volSpike ? 1 : 0) + (stBearish ? 1 : 0)
+
+// Defense Level 결정
+var int currentDefenseLevel = 0
+
+if riskCount >= 4
+    currentDefenseLevel := 3  // 전량 청산
+else if riskCount >= 3
+    currentDefenseLevel := 2  // 50% 청산
+else if riskCount >= 2
+    currentDefenseLevel := 1  // 신규 진입 중지
+else
+    currentDefenseLevel := 0  // 정상
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          STATE & POSITION
+// ═══════════════════════════════════════════════════════════════════════════
+
+var float entryPrice = na
+var float stopPrice = na
+var float tpPrice = na
+var bool halfExited = false
+
+inLong = strategy.position_size > 0
+
+// Normal entry signal (Defense Level 0 에서만)
+bullTrend = close > sma200 and ema50 > ema200
+longSignal = bullTrend and close > donchianHigh[1] and not stBearish and not volSpike
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          ENTRIES (Level 0에서만)
+// ═══════════════════════════════════════════════════════════════════════════
+
+if longSignal and not inLong and currentDefenseLevel == 0
+    strategy.entry("Long", strategy.long)
+    entryPrice := close
+    stopPrice := close - (atr * slMult)
+    tpPrice := close + (atr * tpMult)
+    halfExited := false
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          DEFENSE ACTIONS
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Level 2: 50% 청산
+if inLong and currentDefenseLevel >= 2 and not halfExited
+    strategy.close("Long", comment="DEF L2 50%", qty_percent=50)
+    halfExited := true
+
+// Level 3: 전량 청산
+if inLong and currentDefenseLevel >= 3
+    strategy.close_all(comment="DEF L3 EXIT")
+    entryPrice := na
+    stopPrice := na
+    tpPrice := na
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          NORMAL EXITS
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Take Profit
+if inLong and high >= tpPrice and currentDefenseLevel < 3
+    strategy.close("Long", comment="TP")
+    entryPrice := na
+    stopPrice := na
+    tpPrice := na
+
+// Stop Loss
+if inLong and low <= stopPrice
+    strategy.close("Long", comment="SL")
+    entryPrice := na
+    stopPrice := na
+    tpPrice := na
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          PLOTTING
+// ═══════════════════════════════════════════════════════════════════════════
+
+plot(sma200, "SMA 200", color=color.gray, linewidth=2)
+plot(ema50, "EMA 50", color=color.blue, linewidth=1)
+plot(supertrend, "SuperTrend", color=stBearish ? color.red : color.green, linewidth=2)
+
+plot(inLong ? stopPrice : na, "Stop", color=color.red, style=plot.style_linebr)
+plot(inLong ? tpPrice : na, "TP", color=color.green, style=plot.style_linebr)
+
+// Defense Level Background
+defColor = currentDefenseLevel == 3 ? color.new(color.red, 70) : currentDefenseLevel == 2 ? color.new(color.orange, 80) : currentDefenseLevel == 1 ? color.new(color.yellow, 85) : na
+bgcolor(defColor)
+
+// Breakdown signal
+plotshape(showSignals and breakdown, "Breakdown", shape.triangledown, location.abovebar, color.red, size=size.small)
+plotshape(showSignals and stFlipBear, "ST Flip", shape.xcross, location.abovebar, color.purple, size=size.small)
+plotshape(showSignals and deathCross, "Death Cross", shape.diamond, location.abovebar, color.black, size=size.normal)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          INFO TABLE
+// ═══════════════════════════════════════════════════════════════════════════
+
+var table info = table.new(position.top_right, 3, 7, border_width=1)
+if barstate.islast
+    // Header
+    levelColor = currentDefenseLevel == 3 ? color.red : currentDefenseLevel == 2 ? color.orange : currentDefenseLevel == 1 ? color.yellow : color.green
+    levelText = currentDefenseLevel == 3 ? "LEVEL 3 ⚠️" : currentDefenseLevel == 2 ? "LEVEL 2" : currentDefenseLevel == 1 ? "LEVEL 1" : "NORMAL"
+    
+    table.cell(info, 0, 0, "DEFENSE", bgcolor=color.navy, text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 0, levelText, bgcolor=levelColor, text_size=size.small)
+    table.cell(info, 2, 0, str.tostring(riskCount) + "/5", bgcolor=levelColor, text_size=size.small)
+    
+    // Risk Signals
+    table.cell(info, 0, 1, "< SMA200", text_size=size.tiny)
+    table.cell(info, 1, 1, belowSMA200 ? "⚠️" : "✓", bgcolor=belowSMA200 ? color.red : color.green, text_size=size.small)
+    table.cell(info, 2, 1, "", text_size=size.tiny)
+    
+    table.cell(info, 0, 2, "Death X", text_size=size.tiny)
+    table.cell(info, 1, 2, deathCrossActive ? "⚠️" : "✓", bgcolor=deathCrossActive ? color.red : color.green, text_size=size.small)
+    table.cell(info, 2, 2, "", text_size=size.tiny)
+    
+    table.cell(info, 0, 3, "Breakdown", text_size=size.tiny)
+    table.cell(info, 1, 3, breakdown ? "⚠️" : "✓", bgcolor=breakdown ? color.red : color.green, text_size=size.small)
+    table.cell(info, 2, 3, "", text_size=size.tiny)
+    
+    table.cell(info, 0, 4, "Vol Spike", text_size=size.tiny)
+    table.cell(info, 1, 4, volSpike ? "⚠️" : "✓", bgcolor=volSpike ? color.orange : color.green, text_size=size.small)
+    table.cell(info, 2, 4, "", text_size=size.tiny)
+    
+    table.cell(info, 0, 5, "SuperTrend", text_size=size.tiny)
+    table.cell(info, 1, 5, stBearish ? "BEAR" : "BULL", bgcolor=stBearish ? color.red : color.green, text_size=size.small)
+    table.cell(info, 2, 5, "", text_size=size.tiny)
+    
+    table.cell(info, 0, 6, "Action", text_size=size.tiny)
+    actionText = currentDefenseLevel == 3 ? "전량청산" : currentDefenseLevel == 2 ? "50%청산" : currentDefenseLevel == 1 ? "진입중지" : "정상거래"
+    table.cell(info, 1, 6, actionText, bgcolor=levelColor, text_size=size.small)
+    table.cell(info, 2, 6, "", text_size=size.tiny)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          ALERTS
+// ═══════════════════════════════════════════════════════════════════════════
+
+alertcondition(currentDefenseLevel[1] < 1 and currentDefenseLevel >= 1, "Defense L1", "⚠️ Defense Level 1: 신규 진입 중지")
+alertcondition(currentDefenseLevel[1] < 2 and currentDefenseLevel >= 2, "Defense L2", "🔶 Defense Level 2: 50% 청산 권고")
+alertcondition(currentDefenseLevel[1] < 3 and currentDefenseLevel >= 3, "Defense L3", "🔴 Defense Level 3: 전량 청산!")
+alertcondition(deathCross, "Death Cross", "💀 Death Cross 발생!")
+alertcondition(breakdown, "Breakdown", "📉 채널 하단 이탈!")

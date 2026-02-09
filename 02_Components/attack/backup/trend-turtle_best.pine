@@ -1,0 +1,157 @@
+//@version=5
+strategy("Trend + Turtle Strategy", overlay=true, default_qty_type=strategy.percent_of_equity, default_qty_value=100, initial_capital=10000, commission_type=strategy.commission.percent, commission_value=0.1, process_orders_on_close=true, pyramiding=4)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          TURTLE + TREND FOLLOWING
+// 터틀: 돈치안 채널 돌파 + ATR 포지션 사이징 + 피라미딩
+// ═══════════════════════════════════════════════════════════════════════════
+
+// === Donchian Channel ===
+donchianLen = input.int(20, "Donchian Length", group="Turtle")
+exitLen     = input.int(10, "Exit Channel Length", group="Turtle")
+
+// === ATR Position Sizing ===
+atrLen      = input.int(20, "ATR Length", group="Risk")
+riskPercent = input.float(2.0, "Risk % per Trade", minval=0.5, maxval=5.0, group="Risk")
+atrMult     = input.float(2.0, "ATR Stop Multiplier", group="Risk")
+
+// === Pyramiding ===
+usePyramid  = input.bool(true, "Enable Pyramiding", group="Pyramiding")
+pyramidATR  = input.float(0.5, "Add on every N ATR", group="Pyramiding")
+maxUnits    = input.int(4, "Max Units", minval=1, maxval=10, group="Pyramiding")
+
+// === Trend Filter (EMA) ===
+useTrendFilter = input.bool(true, "Use Trend Filter", group="Trend")
+emaLen      = input.int(55, "Trend EMA Length", group="Trend")
+
+showEMAs    = input.bool(true, "Show EMAs", group="Display")
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          CALCULATIONS
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Donchian Channel
+upperDC = ta.highest(high, donchianLen)
+lowerDC = ta.lowest(low, donchianLen)
+exitUpperDC = ta.highest(high, exitLen)
+exitLowerDC = ta.lowest(low, exitLen)
+
+atr = ta.atr(atrLen)
+ema = ta.ema(close, emaLen)
+
+// Trend Filter
+bullTrend = not useTrendFilter or close > ema
+bearTrend = not useTrendFilter or close < ema
+
+// Breakout Signals
+longBreakout = high > upperDC[1] and bullTrend
+shortBreakout = low < lowerDC[1] and bearTrend
+
+// Position Sizing (ATR-based)
+dollarRisk = strategy.equity * riskPercent / 100
+stopDistance = atr * atrMult
+unitSize = stopDistance > 0 ? dollarRisk / stopDistance : 1
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          STATE TRACKING
+// ═══════════════════════════════════════════════════════════════════════════
+
+var int units = 0
+var float lastEntryPrice = na
+var float stopPrice = na
+
+inLong = strategy.position_size > 0
+inShort = strategy.position_size < 0
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          LONG ENTRIES
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Initial Long Entry
+if longBreakout and not inLong and not inShort
+    strategy.entry("Long", strategy.long, qty=unitSize)
+    units := 1
+    lastEntryPrice := close
+    stopPrice := close - (atr * atrMult)
+
+// Pyramid Long
+if inLong and usePyramid and units < maxUnits
+    if close >= lastEntryPrice + (atr * pyramidATR)
+        strategy.entry("Long Add", strategy.long, qty=unitSize)
+        units := units + 1
+        lastEntryPrice := close
+        stopPrice := math.max(stopPrice, close - (atr * atrMult))
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          SHORT ENTRIES
+// ═══════════════════════════════════════════════════════════════════════════
+
+if shortBreakout and not inShort and not inLong
+    strategy.entry("Short", strategy.short, qty=unitSize)
+    units := 1
+    lastEntryPrice := close
+    stopPrice := close + (atr * atrMult)
+
+if inShort and usePyramid and units < maxUnits
+    if close <= lastEntryPrice - (atr * pyramidATR)
+        strategy.entry("Short Add", strategy.short, qty=unitSize)
+        units := units + 1
+        lastEntryPrice := close
+        stopPrice := math.min(stopPrice, close + (atr * atrMult))
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          EXITS
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Stop Loss
+if inLong and low <= stopPrice
+    strategy.close_all(comment="Stop")
+    units := 0
+    lastEntryPrice := na
+    stopPrice := na
+
+if inShort and high >= stopPrice
+    strategy.close_all(comment="Stop")
+    units := 0
+    lastEntryPrice := na
+    stopPrice := na
+
+// Exit on opposite channel
+if inLong and low < exitLowerDC[1]
+    strategy.close_all(comment="Exit Channel")
+    units := 0
+    lastEntryPrice := na
+    stopPrice := na
+
+if inShort and high > exitUpperDC[1]
+    strategy.close_all(comment="Exit Channel")
+    units := 0
+    lastEntryPrice := na
+    stopPrice := na
+
+// Reset on flat
+if strategy.position_size == 0
+    units := 0
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          PLOTTING
+// ═══════════════════════════════════════════════════════════════════════════
+
+plot(upperDC, "Upper DC", color=color.green, linewidth=1)
+plot(lowerDC, "Lower DC", color=color.red, linewidth=1)
+plot(showEMAs ? ema : na, "Trend EMA", color=color.gray, linewidth=2)
+plot(inLong or inShort ? stopPrice : na, "Stop", color=color.red, style=plot.style_stepline, linewidth=2)
+
+bgcolor(longBreakout ? color.new(color.green, 90) : shortBreakout ? color.new(color.red, 90) : na)
+
+// Info Table
+var table info = table.new(position.top_right, 2, 4, border_width=1)
+if barstate.islast
+    table.cell(info, 0, 0, "Units", text_size=size.small)
+    table.cell(info, 1, 0, str.tostring(units) + "/" + str.tostring(maxUnits), bgcolor=units > 0 ? color.green : color.gray, text_size=size.small)
+    table.cell(info, 0, 1, "Stop", text_size=size.small)
+    table.cell(info, 1, 1, not na(stopPrice) ? str.tostring(stopPrice, "#.##") : "-", text_size=size.small)
+    table.cell(info, 0, 2, "ATR", text_size=size.small)
+    table.cell(info, 1, 2, str.tostring(atr, "#.##"), text_size=size.small)
+    table.cell(info, 0, 3, "Trend", text_size=size.small)
+    table.cell(info, 1, 3, bullTrend ? "BULL" : "BEAR", bgcolor=bullTrend ? color.green : color.red, text_size=size.small)

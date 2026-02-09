@@ -1,0 +1,409 @@
+//@version=5
+indicator("Tail-Support MA Finder (ML-Optimized Support/Resist Split)", overlay=true, max_labels_count=500)
+
+// =====================
+// ==== Inputs ====
+// =====================
+minLen       = input.int(5,    "Min Length", minval=1, group="MA Range")
+maxLen       = input.int(200,  "Max Length", minval=2, group="MA Range")
+atrLen       = input.int(14,   "ATR Length", minval=1, group="Core Settings")
+zoneMult     = input.float(0.20, "MA Zone (ATR)", minval=0.0, step=0.01, group="Core Settings")
+lookahead    = input.int(5,    "Outcome Window (bars)", minval=1, maxval=50, group="Core Settings")
+rewardMult   = input.float(0.80, "Outcome Threshold (ATR)", minval=0.0, step=0.05, group="Core Settings")
+cooldownBars = input.int(3,    "Cooldown after event", minval=0, maxval=50, group="Core Settings")
+
+// Anti-Overfit Settings
+smoothLen    = input.int(10,   "Best MA Lock Period", minval=1, maxval=100, group="Anti-Overfit")
+minScoreDiff = input.float(0.02, "Min Score Diff to Switch", minval=0.0, step=0.01, group="Anti-Overfit")
+minEvents    = input.int(3,    "Min Events for Valid", minval=1, maxval=20, group="Anti-Overfit")
+
+// ML Feature Settings
+useRsiFilter = input.bool(true, "Use RSI Score", group="ML Features", inline="rsi")
+rsiLen       = input.int(14, "Len", inline="rsi", group="ML Features")
+useAdxFilter = input.bool(true, "Use ADX Score", group="ML Features", inline="adx")
+adxLen       = input.int(14, "Len", inline="adx", group="ML Features")
+useCciFilter = input.bool(false, "Use CCI Score", group="ML Features", inline="cci")
+cciLen       = input.int(20, "Len", inline="cci", group="ML Features")
+featureWeight = input.float(0.3, "Feature Weight in Score", minval=0.0, maxval=1.0, step=0.05, group="ML Features")
+
+// Display Settings
+plotLongMA   = input.bool(true,  "Plot Support EMA", group="Display")
+plotShortMA  = input.bool(true,  "Plot Resist EMA", group="Display")
+plotEvents   = input.bool(true,  "Plot Events", group="Display")
+showStatsTbl = input.bool(true,  "Show Stats Table", group="Display")
+showOptTbl   = input.bool(true,  "Show Optimization History", group="Display")
+
+// =====================
+// ==== Helpers ====
+// =====================
+bodyLow  = math.min(open, close)
+bodyHigh = math.max(open, close)
+atr      = ta.atr(atrLen)
+
+// Normalized Features (0~1 range)
+n_rsi = ta.rsi(close, rsiLen) / 100.0
+n_adx = math.min(ta.rma(math.abs(ta.change(high) - ta.change(low)), adxLen), 100) / 100.0
+n_cci = (ta.cci(close, cciLen) + 200) / 400.0
+
+f_supportTouch(_ma) =>
+    (low <= _ma) and (_ma <= bodyLow)
+
+f_resistTouch(_ma) =>
+    (bodyHigh <= _ma) and (_ma <= high)
+
+f_supportEvent(_ma, _atr) =>
+    isTailTouch = (low <= _ma) and (_ma <= bodyLow)
+    isReject    = close > _ma
+    isInZone    = math.abs(_ma - low) <= (zoneMult * _atr)
+    isTailTouch and isReject and isInZone
+
+f_resistEvent(_ma, _atr) =>
+    isTailTouch = (bodyHigh <= _ma) and (_ma <= high)
+    isReject    = close < _ma
+    isInZone    = math.abs(_ma - high) <= (zoneMult * _atr)
+    isTailTouch and isReject and isInZone
+
+f_featureScore(_isLong) =>
+    score = 0.0
+    featureCount = 0.0
+    
+    if useRsiFilter
+        if _isLong
+            score := score + (n_rsi < 0.5 ? (0.5 - n_rsi) * 2 : 0.0)
+        else
+            score := score + (n_rsi > 0.5 ? (n_rsi - 0.5) * 2 : 0.0)
+        featureCount := featureCount + 1
+    
+    if useAdxFilter
+        score := score + n_adx
+        featureCount := featureCount + 1
+    
+    if useCciFilter
+        if _isLong
+            score := score + (n_cci < 0.5 ? (0.5 - n_cci) * 2 : 0.0)
+        else
+            score := score + (n_cci > 0.5 ? (n_cci - 0.5) * 2 : 0.0)
+        featureCount := featureCount + 1
+    
+    featureCount > 0 ? score / featureCount : 0.5
+
+// =====================
+// ==== Arrays ====
+// =====================
+rangeN = math.max(maxLen - minLen + 1, 1)
+
+var emaPrev = array.new_float()
+
+// Support Arrays
+var supTouchCnt  = array.new_int()
+var supEventCnt  = array.new_int()
+var supWinCnt    = array.new_int()
+var supCdLeft    = array.new_int()
+var supPendLeft  = array.new_int()
+var supPendEntry = array.new_float()
+var supPendAtr   = array.new_float()
+var supPendMaxH  = array.new_float()
+var supFeatScore = array.new_float()
+
+// Resist Arrays
+var resTouchCnt  = array.new_int()
+var resEventCnt  = array.new_int()
+var resWinCnt    = array.new_int()
+var resCdLeft    = array.new_int()
+var resPendLeft  = array.new_int()
+var resPendEntry = array.new_float()
+var resPendAtr   = array.new_float()
+var resPendMinL  = array.new_float()
+var resFeatScore = array.new_float()
+
+// History Arrays
+var longLenHistory  = array.new_int(0)
+var shortLenHistory = array.new_int(0)
+var longScoreHistory  = array.new_float(0)
+var shortScoreHistory = array.new_float(0)
+
+// Locked Best
+var int   lockedSupLen   = na
+var float lockedSupScore = na
+var int   supLockTimer   = 0
+
+var int   lockedResLen   = na
+var float lockedResScore = na
+var int   resLockTimer   = 0
+
+// =====================
+// ==== Init ====
+// =====================
+f_init(_n) =>
+    array.clear(emaPrev)
+    
+    array.clear(supTouchCnt), array.clear(supEventCnt), array.clear(supWinCnt)
+    array.clear(supCdLeft),   array.clear(supPendLeft), array.clear(supPendEntry)
+    array.clear(supPendAtr),  array.clear(supPendMaxH), array.clear(supFeatScore)
+    
+    array.clear(resTouchCnt), array.clear(resEventCnt), array.clear(resWinCnt)
+    array.clear(resCdLeft),   array.clear(resPendLeft), array.clear(resPendEntry)
+    array.clear(resPendAtr),  array.clear(resPendMinL), array.clear(resFeatScore)
+
+    for _ = 0 to _n - 1
+        array.push(emaPrev, na)
+        
+        array.push(supTouchCnt, 0),  array.push(supEventCnt, 0), array.push(supWinCnt, 0)
+        array.push(supCdLeft, 0),    array.push(supPendLeft, 0), array.push(supPendEntry, na)
+        array.push(supPendAtr, na),  array.push(supPendMaxH, na), array.push(supFeatScore, 0.0)
+        
+        array.push(resTouchCnt, 0),  array.push(resEventCnt, 0), array.push(resWinCnt, 0)
+        array.push(resCdLeft, 0),    array.push(resPendLeft, 0), array.push(resPendEntry, na)
+        array.push(resPendAtr, na),  array.push(resPendMinL, na), array.push(resFeatScore, 0.0)
+
+var int _prevMin = na
+var int _prevMax = na
+if barstate.isfirst or _prevMin != minLen or _prevMax != maxLen
+    _prevMin := minLen
+    _prevMax := maxLen
+    f_init(rangeN)
+
+// =====================
+// ==== Main Loop ====
+// =====================
+int   bestSupLen = na
+float bestSupVal = na
+float bestSupMA  = na
+
+int   bestResLen = na
+float bestResVal = na
+float bestResMA  = na
+
+supFeatureNow  = f_featureScore(true)
+resFeatureNow = f_featureScore(false)
+
+for L = minLen to maxLen
+    idx = L - minLen
+    alpha = 2.0 / (L + 1.0)
+
+    prev = array.get(emaPrev, idx)
+    ema = na(prev) ? close : (prev + alpha * (close - prev))
+    array.set(emaPrev, idx, ema)
+
+    // ========== SUPPORT ==========
+    if f_supportTouch(ema)
+        array.set(supTouchCnt, idx, array.get(supTouchCnt, idx) + 1)
+
+    supCd = array.get(supCdLeft, idx)
+    if supCd > 0
+        array.set(supCdLeft, idx, supCd - 1)
+
+    supPLeft = array.get(supPendLeft, idx)
+    if supPLeft > 0
+        array.set(supPendMaxH, idx, math.max(array.get(supPendMaxH, idx), high))
+        supPLeft2 = supPLeft - 1
+        array.set(supPendLeft, idx, supPLeft2)
+
+        if supPLeft2 == 0
+            entry = array.get(supPendEntry, idx)
+            aEnt  = array.get(supPendAtr, idx)
+            thr   = aEnt * rewardMult
+            if (array.get(supPendMaxH, idx) - entry) >= thr
+                array.set(supWinCnt, idx, array.get(supWinCnt, idx) + 1)
+            array.set(supPendEntry, idx, na)
+            array.set(supPendAtr, idx, na)
+            array.set(supPendMaxH, idx, na)
+
+    supCanFire = (array.get(supCdLeft, idx) == 0) and (array.get(supPendLeft, idx) == 0)
+    if supCanFire and f_supportEvent(ema, atr)
+        array.set(supEventCnt, idx, array.get(supEventCnt, idx) + 1)
+        array.set(supPendLeft, idx, lookahead)
+        array.set(supPendEntry, idx, close)
+        array.set(supPendAtr, idx, atr)
+        array.set(supPendMaxH, idx, high)
+        array.set(supCdLeft, idx, cooldownBars)
+        oldFeat = array.get(supFeatScore, idx)
+        array.set(supFeatScore, idx, oldFeat + supFeatureNow)
+
+    supTC = array.get(supTouchCnt, idx)
+    supEC = array.get(supEventCnt, idx)
+    supWC = array.get(supWinCnt, idx)
+    supFS_base = (supTC > 0) ? (supEC / supTC) : na
+    supWR = (supEC > 0) ? (supWC / supEC) : na
+    supFeatAvg = (supEC > 0) ? (array.get(supFeatScore, idx) / supEC) : 0.0
+    
+    supBase = (supEC >= minEvents and not na(supFS_base) and not na(supWR)) ? (supFS_base * supWR) : na
+    supFN = not na(supBase) ? ((1 - featureWeight) * supBase + featureWeight * supFeatAvg * supWR) : na
+
+    if not na(supFN)
+        if na(bestSupVal) or supFN > bestSupVal
+            bestSupVal := supFN
+            bestSupLen := L
+            bestSupMA  := ema
+
+    // ========== RESIST ==========
+    if f_resistTouch(ema)
+        array.set(resTouchCnt, idx, array.get(resTouchCnt, idx) + 1)
+
+    resCd = array.get(resCdLeft, idx)
+    if resCd > 0
+        array.set(resCdLeft, idx, resCd - 1)
+
+    resPLeft = array.get(resPendLeft, idx)
+    if resPLeft > 0
+        array.set(resPendMinL, idx, math.min(array.get(resPendMinL, idx), low))
+        resPLeft2 = resPLeft - 1
+        array.set(resPendLeft, idx, resPLeft2)
+
+        if resPLeft2 == 0
+            entry = array.get(resPendEntry, idx)
+            aEnt  = array.get(resPendAtr, idx)
+            thr   = aEnt * rewardMult
+            if (entry - array.get(resPendMinL, idx)) >= thr
+                array.set(resWinCnt, idx, array.get(resWinCnt, idx) + 1)
+            array.set(resPendEntry, idx, na)
+            array.set(resPendAtr, idx, na)
+            array.set(resPendMinL, idx, na)
+
+    resCanFire = (array.get(resCdLeft, idx) == 0) and (array.get(resPendLeft, idx) == 0)
+    if resCanFire and f_resistEvent(ema, atr)
+        array.set(resEventCnt, idx, array.get(resEventCnt, idx) + 1)
+        array.set(resPendLeft, idx, lookahead)
+        array.set(resPendEntry, idx, close)
+        array.set(resPendAtr, idx, atr)
+        array.set(resPendMinL, idx, low)
+        array.set(resCdLeft, idx, cooldownBars)
+        oldFeat = array.get(resFeatScore, idx)
+        array.set(resFeatScore, idx, oldFeat + resFeatureNow)
+
+    resTC = array.get(resTouchCnt, idx)
+    resEC = array.get(resEventCnt, idx)
+    resWC = array.get(resWinCnt, idx)
+    resFS_base = (resTC > 0) ? (resEC / resTC) : na
+    resWR = (resEC > 0) ? (resWC / resEC) : na
+    resFeatAvg = (resEC > 0) ? (array.get(resFeatScore, idx) / resEC) : 0.0
+    
+    resBase = (resEC >= minEvents and not na(resFS_base) and not na(resWR)) ? (resFS_base * resWR) : na
+    resFN = not na(resBase) ? ((1 - featureWeight) * resBase + featureWeight * resFeatAvg * resWR) : na
+
+    if not na(resFN)
+        if na(bestResVal) or resFN > bestResVal
+            bestResVal := resFN
+            bestResLen := L
+            bestResMA  := ema
+
+// =====================
+// ==== Lock Logic ====
+// =====================
+supLockTimer := supLockTimer - 1
+if not na(bestSupLen)
+    if na(lockedSupLen)
+        lockedSupLen   := bestSupLen
+        lockedSupScore := bestSupVal
+        supLockTimer   := smoothLen
+        array.push(longLenHistory, bestSupLen)
+        array.push(longScoreHistory, bestSupVal)
+    else if supLockTimer <= 0
+        if (bestSupVal - lockedSupScore) > minScoreDiff
+            lockedSupLen   := bestSupLen
+            lockedSupScore := bestSupVal
+            supLockTimer   := smoothLen
+            array.push(longLenHistory, bestSupLen)
+            array.push(longScoreHistory, bestSupVal)
+            if array.size(longLenHistory) > 10
+                array.shift(longLenHistory)
+                array.shift(longScoreHistory)
+
+resLockTimer := resLockTimer - 1
+if not na(bestResLen)
+    if na(lockedResLen)
+        lockedResLen   := bestResLen
+        lockedResScore := bestResVal
+        resLockTimer   := smoothLen
+        array.push(shortLenHistory, bestResLen)
+        array.push(shortScoreHistory, bestResVal)
+    else if resLockTimer <= 0
+        if (bestResVal - lockedResScore) > minScoreDiff
+            lockedResLen   := bestResLen
+            lockedResScore := bestResVal
+            resLockTimer   := smoothLen
+            array.push(shortLenHistory, bestResLen)
+            array.push(shortScoreHistory, bestResVal)
+            if array.size(shortLenHistory) > 10
+                array.shift(shortLenHistory)
+                array.shift(shortScoreHistory)
+
+float finalSupMA = not na(lockedSupLen) ? array.get(emaPrev, lockedSupLen - minLen) : na
+float finalResMA = not na(lockedResLen) ? array.get(emaPrev, lockedResLen - minLen) : na
+
+// =====================
+// ==== Plot ====
+// =====================
+plot(plotLongMA and not na(finalSupMA) ? finalSupMA : na, 
+     title="Support EMA", color=color.new(color.green, 0), linewidth=2)
+plot(plotShortMA and not na(finalResMA) ? finalResMA : na, 
+     title="Resist EMA", color=color.new(color.red, 0), linewidth=2)
+
+supEvent = not na(finalSupMA) ? f_supportEvent(finalSupMA, atr) : false
+resEvent = not na(finalResMA) ? f_resistEvent(finalResMA, atr) : false
+
+supColor  = color.from_gradient(supFeatureNow, 0, 1, color.new(color.green, 60), color.new(color.green, 0))
+resColor = color.from_gradient(resFeatureNow, 0, 1, color.new(color.red, 60), color.new(color.red, 0))
+
+plotshape(plotEvents and supEvent,  style=shape.triangleup,   
+          location=location.belowbar, color=supColor, size=size.small, title="Support Event")
+plotshape(plotEvents and resEvent, style=shape.triangledown, 
+          location=location.abovebar, color=resColor, size=size.small, title="Resist Event")
+
+// =====================
+// ==== Tables ====
+// =====================
+var table statsTbl = table.new(position.top_right, 7, 3, border_width=1)
+if showStatsTbl and barstate.islast
+    table.cell(statsTbl, 0, 0, "Type",    bgcolor=color.gray, text_color=color.white, text_size=size.small)
+    table.cell(statsTbl, 1, 0, "EMA",     bgcolor=color.gray, text_color=color.white, text_size=size.small)
+    table.cell(statsTbl, 2, 0, "Score",   bgcolor=color.gray, text_color=color.white, text_size=size.small)
+    table.cell(statsTbl, 3, 0, "Touches", bgcolor=color.gray, text_color=color.white, text_size=size.small)
+    table.cell(statsTbl, 4, 0, "Events",  bgcolor=color.gray, text_color=color.white, text_size=size.small)
+    table.cell(statsTbl, 5, 0, "WinRate", bgcolor=color.gray, text_color=color.white, text_size=size.small)
+    table.cell(statsTbl, 6, 0, "MLFeat",  bgcolor=color.gray, text_color=color.white, text_size=size.small)
+
+    table.cell(statsTbl, 0, 1, "SUPPORT", bgcolor=color.new(color.green, 80), text_size=size.small)
+    if not na(lockedSupLen)
+        sIdx = lockedSupLen - minLen
+        sEC = array.get(supEventCnt, sIdx)
+        sTC = array.get(supTouchCnt, sIdx)
+        sWC = array.get(supWinCnt, sIdx)
+        table.cell(statsTbl, 1, 1, str.tostring(lockedSupLen), text_size=size.small)
+        table.cell(statsTbl, 2, 1, str.tostring(lockedSupScore, "#.####"), text_size=size.small)
+        table.cell(statsTbl, 3, 1, str.tostring(sTC), text_size=size.small)
+        table.cell(statsTbl, 4, 1, str.tostring(sEC), text_size=size.small)
+        table.cell(statsTbl, 5, 1, str.tostring(sEC > 0 ? sWC/sEC : 0, "#.##%"), text_size=size.small)
+        table.cell(statsTbl, 6, 1, str.tostring(sEC > 0 ? array.get(supFeatScore, sIdx)/sEC : 0, "#.##"), text_size=size.small)
+
+    table.cell(statsTbl, 0, 2, "RESIST", bgcolor=color.new(color.red, 80), text_size=size.small)
+    if not na(lockedResLen)
+        rIdx = lockedResLen - minLen
+        rEC = array.get(resEventCnt, rIdx)
+        rTC = array.get(resTouchCnt, rIdx)
+        rWC = array.get(resWinCnt, rIdx)
+        table.cell(statsTbl, 1, 2, str.tostring(lockedResLen), text_size=size.small)
+        table.cell(statsTbl, 2, 2, str.tostring(lockedResScore, "#.####"), text_size=size.small)
+        table.cell(statsTbl, 3, 2, str.tostring(rTC), text_size=size.small)
+        table.cell(statsTbl, 4, 2, str.tostring(rEC), text_size=size.small)
+        table.cell(statsTbl, 5, 2, str.tostring(rEC > 0 ? rWC/rEC : 0, "#.##%"), text_size=size.small)
+        table.cell(statsTbl, 6, 2, str.tostring(rEC > 0 ? array.get(resFeatScore, rIdx)/rEC : 0, "#.##"), text_size=size.small)
+
+var table optTbl = table.new(position.bottom_right, 3, 12, border_width=1)
+if showOptTbl and barstate.islast
+    table.cell(optTbl, 0, 0, "History", bgcolor=color.gray, text_color=color.white, text_size=size.tiny)
+    table.cell(optTbl, 1, 0, "Support", bgcolor=color.new(color.green, 50), text_size=size.tiny)
+    table.cell(optTbl, 2, 0, "Resist",  bgcolor=color.new(color.red, 50), text_size=size.tiny)
+    for i = 0 to math.min(9, math.max(array.size(longLenHistory), array.size(shortLenHistory)) - 1)
+        row = i + 1
+        table.cell(optTbl, 0, row, str.tostring(i + 1), text_size=size.tiny)
+        if i < array.size(longLenHistory)
+            table.cell(optTbl, 1, row, str.tostring(array.get(longLenHistory, array.size(longLenHistory)-1-i)) + " (" + str.tostring(array.get(longScoreHistory, array.size(longScoreHistory)-1-i), "#.##") + ")", text_size=size.tiny)
+        if i < array.size(shortLenHistory)
+            table.cell(optTbl, 2, row, str.tostring(array.get(shortLenHistory, array.size(shortLenHistory)-1-i)) + " (" + str.tostring(array.get(shortScoreHistory, array.size(shortScoreHistory)-1-i), "#.##") + ")", text_size=size.tiny)
+
+// =====================
+// ==== Alerts ====
+// =====================
+alertcondition(supEvent, title='Support Signal', message='Support Signal @ {{ticker}} | EMA: ' + str.tostring(lockedSupLen))
+alertcondition(resEvent, title='Resist Signal', message='Resist Signal @ {{ticker}} | EMA: ' + str.tostring(lockedResLen))

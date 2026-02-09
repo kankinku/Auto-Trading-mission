@@ -1,0 +1,337 @@
+//@version=5
+strategy("Unified Alpha Strategy", overlay=true, default_qty_type=strategy.percent_of_equity, default_qty_value=100, initial_capital=10000, commission_type=strategy.commission.percent, commission_value=0.1, process_orders_on_close=true, pyramiding=3)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          UNIFIED ALPHA - 통합 전략
+// 공격 + 방어 + 거래 빈도 증가
+// Signal Types:
+// 1. Donchian Breakout (기존)
+// 2. Bollinger Squeeze Breakout (NEW)
+// 3. Pullback to EMA (NEW)
+// 4. Inside Bar Breakout (NEW)
+// + Defense Layer (레짐 필터)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          INPUTS
+// ═══════════════════════════════════════════════════════════════════════════
+
+// === Signal Selection ===
+useDonchian   = input.bool(true, "① Donchian Breakout", group="Signals")
+useSqueeze    = input.bool(true, "② BB Squeeze Breakout", group="Signals")
+usePullback   = input.bool(true, "③ Pullback to EMA", group="Signals")
+useInsideBar  = input.bool(true, "④ Inside Bar Breakout", group="Signals")
+
+// === Donchian ===
+donchianLen   = input.int(20, "Donchian Length", group="Donchian")
+exitLen       = input.int(10, "Exit Channel Length", group="Donchian")
+
+// === Bollinger / Squeeze ===
+bbLen         = input.int(20, "BB Length", group="Squeeze")
+bbMult        = input.float(2.0, "BB Multiplier", group="Squeeze")
+kcLen         = input.int(20, "Keltner Length", group="Squeeze")
+kcMult        = input.float(1.5, "Keltner Multiplier", group="Squeeze")
+squeezeRelease = input.int(3, "Squeeze Release Bars", group="Squeeze")
+
+// === Pullback ===
+pullbackEMA   = input.int(21, "Pullback EMA", group="Pullback")
+pullbackDepth = input.float(0.5, "Pullback Depth (ATR x)", group="Pullback")
+
+// === Trend Filter ===
+trendEMA      = input.int(55, "Trend EMA", group="Trend")
+useTrendFilter = input.bool(true, "Use Trend Filter", group="Trend")
+
+// === ADX Filter ===
+adxLen        = input.int(14, "ADX Length", group="ADX")
+adxThresh     = input.int(20, "ADX Threshold", group="ADX")
+
+// === Defense Layer ===
+useDefense    = input.bool(true, "Use Defense Layer", group="Defense")
+smaLong       = input.int(200, "Long SMA", group="Defense")
+volSpikeMult  = input.float(1.5, "Vol Spike Mult", group="Defense")
+
+// === Risk ===
+atrLen        = input.int(14, "ATR Length", group="Risk")
+slMult        = input.float(2.0, "Stop Loss (ATR x)", group="Risk")
+tpMult        = input.float(3.0, "Take Profit (ATR x)", group="Risk")
+riskPercent   = input.float(2.0, "Risk %", group="Risk")
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          CORE CALCULATIONS
+// ═══════════════════════════════════════════════════════════════════════════
+
+atr = ta.atr(atrLen)
+ema55 = ta.ema(close, trendEMA)
+ema21 = ta.ema(close, pullbackEMA)
+sma200 = ta.sma(close, smaLong)
+
+// ADX/DI
+[diPlus, diMinus, adxValue] = ta.dmi(adxLen, adxLen)
+
+// Donchian
+upperDC = ta.highest(high, donchianLen)
+lowerDC = ta.lowest(low, donchianLen)
+exitUpper = ta.highest(high, exitLen)
+exitLower = ta.lowest(low, exitLen)
+
+// Bollinger Bands
+bbBasis = ta.sma(close, bbLen)
+bbDev = ta.stdev(close, bbLen) * bbMult
+bbUpper = bbBasis + bbDev
+bbLower = bbBasis - bbDev
+
+// Keltner Channel (for squeeze)
+kcBasis = ta.ema(close, kcLen)
+kcRange = ta.atr(kcLen) * kcMult
+kcUpper = kcBasis + kcRange
+kcLower = kcBasis - kcRange
+
+// Squeeze Detection (BB inside KC = low vol)
+squeeze = bbLower > kcLower and bbUpper < kcUpper
+squeezeOff = not squeeze
+squeezeFired = squeeze[1] and squeezeOff
+
+// Inside Bar
+insideBar = high < high[1] and low > low[1]
+insideBarBreakUp = insideBar[1] and close > high[1]
+insideBarBreakDn = insideBar[1] and close < low[1]
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          TREND & REGIME
+// ═══════════════════════════════════════════════════════════════════════════
+
+bullTrend = not useTrendFilter or close > ema55
+bearTrend = not useTrendFilter or close < ema55
+adxOK = adxValue > adxThresh
+longDI = diPlus > diMinus
+shortDI = diMinus > diPlus
+
+// Defense: Risk Signals
+belowSMA200 = close < sma200
+atrMA = ta.sma(atr, 50)
+volSpike = atr > atrMA * volSpikeMult
+[st, stDir] = ta.supertrend(3.0, 10)
+stBearish = stDir > 0
+ema50 = ta.ema(close, 50)
+deathCross = ema50 < sma200
+
+// Risk Count
+riskCount = (belowSMA200 ? 1 : 0) + (volSpike ? 1 : 0) + (stBearish ? 1 : 0) + (deathCross ? 1 : 0)
+
+// Defense Level
+defenseActive = useDefense and riskCount >= 3
+caution = useDefense and riskCount >= 2
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          SIGNAL GENERATION
+// ═══════════════════════════════════════════════════════════════════════════
+
+// 1. Donchian Breakout
+donchianLong = useDonchian and high > upperDC[1] and bullTrend and adxOK and longDI
+donchianShort = useDonchian and low < lowerDC[1] and bearTrend and adxOK and shortDI
+
+// 2. Bollinger Squeeze Breakout
+squeezeLong = useSqueeze and squeezeFired and close > bbUpper[1] and bullTrend
+squeezeShort = useSqueeze and squeezeFired and close < bbLower[1] and bearTrend
+
+// 3. Pullback to EMA
+pullbackZone = close > ema21 - (atr * pullbackDepth) and close < ema21 + (atr * pullbackDepth * 0.5)
+pullbackLong = usePullback and pullbackZone and close > ema55 and bullTrend and ta.rising(ema55, 5)
+pullbackShort = usePullback and pullbackZone and close < ema55 and bearTrend and ta.falling(ema55, 5)
+
+// 4. Inside Bar Breakout
+ibLong = useInsideBar and insideBarBreakUp and bullTrend
+ibShort = useInsideBar and insideBarBreakDn and bearTrend
+
+// Combined Signals (OR logic for more trades)
+longSignal = (donchianLong or squeezeLong or pullbackLong or ibLong) and not defenseActive
+shortSignal = (donchianShort or squeezeShort or pullbackShort or ibShort) and not defenseActive
+
+// Signal Type for labeling
+var string signalType = ""
+if donchianLong or donchianShort
+    signalType := "DC"
+else if squeezeLong or squeezeShort
+    signalType := "SQ"
+else if pullbackLong or pullbackShort
+    signalType := "PB"
+else if ibLong or ibShort
+    signalType := "IB"
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          STATE & POSITION
+// ═══════════════════════════════════════════════════════════════════════════
+
+var float entryPrice = na
+var float stopPrice = na
+var float tpPrice = na
+var int pyramidCount = 0
+
+inLong = strategy.position_size > 0
+inShort = strategy.position_size < 0
+
+// Position Sizing
+dollarRisk = strategy.equity * riskPercent / 100
+stopDistance = atr * slMult
+unitSize = stopDistance > 0 ? dollarRisk / stopDistance : 1
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          ENTRIES
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Long Entry
+if longSignal and not inLong and not inShort and not caution
+    strategy.entry("Long", strategy.long, qty=unitSize, comment=signalType)
+    entryPrice := close
+    stopPrice := close - (atr * slMult)
+    tpPrice := close + (atr * tpMult)
+    pyramidCount := 1
+
+// Pyramid Long (same signal type)
+if inLong and pyramidCount < 3 and longSignal
+    strategy.entry("Long Add", strategy.long, qty=unitSize, comment="+" + signalType)
+    pyramidCount := pyramidCount + 1
+    stopPrice := math.max(stopPrice, close - (atr * slMult))
+
+// Short Entry
+if shortSignal and not inShort and not inLong and not caution
+    strategy.entry("Short", strategy.short, qty=unitSize, comment=signalType)
+    entryPrice := close
+    stopPrice := close + (atr * slMult)
+    tpPrice := close - (atr * tpMult)
+    pyramidCount := 1
+
+// Pyramid Short
+if inShort and pyramidCount < 3 and shortSignal
+    strategy.entry("Short Add", strategy.short, qty=unitSize, comment="+" + signalType)
+    pyramidCount := pyramidCount + 1
+    stopPrice := math.min(stopPrice, close + (atr * slMult))
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          DEFENSE ACTIONS
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Full exit if defense level 3+
+if (inLong or inShort) and defenseActive
+    strategy.close_all(comment="DEF EXIT")
+    entryPrice := na
+    stopPrice := na
+    tpPrice := na
+    pyramidCount := 0
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          NORMAL EXITS
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Stop Loss
+if inLong and low <= stopPrice
+    strategy.close_all(comment="SL")
+    entryPrice := na
+    pyramidCount := 0
+
+if inShort and high >= stopPrice
+    strategy.close_all(comment="SL")
+    entryPrice := na
+    pyramidCount := 0
+
+// Take Profit
+if inLong and high >= tpPrice
+    strategy.close_all(comment="TP")
+    entryPrice := na
+    pyramidCount := 0
+
+if inShort and low <= tpPrice
+    strategy.close_all(comment="TP")
+    entryPrice := na
+    pyramidCount := 0
+
+// Donchian Exit
+if inLong and useDonchian and low < exitLower[1]
+    strategy.close_all(comment="DC Exit")
+    entryPrice := na
+    pyramidCount := 0
+
+if inShort and useDonchian and high > exitUpper[1]
+    strategy.close_all(comment="DC Exit")
+    entryPrice := na
+    pyramidCount := 0
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          PLOTTING
+// ═══════════════════════════════════════════════════════════════════════════
+
+plot(ema55, "EMA 55", color=color.orange, linewidth=2)
+plot(ema21, "EMA 21", color=color.blue, linewidth=1)
+plot(sma200, "SMA 200", color=color.gray, linewidth=2)
+
+plot(useDonchian ? upperDC : na, "DC Upper", color=color.new(color.green, 70))
+plot(useDonchian ? lowerDC : na, "DC Lower", color=color.new(color.red, 70))
+
+plot(useSqueeze ? bbUpper : na, "BB Upper", color=color.new(color.purple, 70))
+plot(useSqueeze ? bbLower : na, "BB Lower", color=color.new(color.purple, 70))
+
+plot(inLong or inShort ? stopPrice : na, "Stop", color=color.red, style=plot.style_stepline, linewidth=2)
+plot(inLong or inShort ? tpPrice : na, "TP", color=color.green, style=plot.style_stepline, linewidth=1)
+
+// Signal shapes
+plotshape(donchianLong and not inLong, "DC Long", shape.triangleup, location.belowbar, color.green, size=size.small)
+plotshape(squeezeLong and not inLong, "SQ Long", shape.circle, location.belowbar, color.purple, size=size.small)
+plotshape(pullbackLong and not inLong, "PB Long", shape.diamond, location.belowbar, color.blue, size=size.small)
+plotshape(ibLong and not inLong, "IB Long", shape.square, location.belowbar, color.teal, size=size.small)
+
+// Squeeze indicator
+bgcolor(squeeze ? color.new(color.yellow, 90) : na)
+bgcolor(caution ? color.new(color.orange, 90) : defenseActive ? color.new(color.red, 80) : na)
+
+// Inside Bar marker
+plotshape(insideBar, "Inside Bar", shape.xcross, location.abovebar, color.gray, size=size.tiny)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          INFO TABLE
+// ═══════════════════════════════════════════════════════════════════════════
+
+var table info = table.new(position.top_right, 3, 8, border_width=1)
+if barstate.islast
+    defColor = defenseActive ? color.red : caution ? color.orange : color.green
+    defText = defenseActive ? "DEFENSE" : caution ? "CAUTION" : "NORMAL"
+    
+    table.cell(info, 0, 0, "UNIFIED", bgcolor=color.navy, text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 0, defText, bgcolor=defColor, text_size=size.small)
+    table.cell(info, 2, 0, str.tostring(riskCount) + "/4", bgcolor=defColor, text_size=size.small)
+    
+    table.cell(info, 0, 1, "Signals", bgcolor=color.gray, text_size=size.tiny)
+    table.cell(info, 1, 1, "ON", bgcolor=color.gray, text_size=size.tiny)
+    table.cell(info, 2, 1, "NOW", bgcolor=color.gray, text_size=size.tiny)
+    
+    table.cell(info, 0, 2, "① Donchian", text_size=size.tiny)
+    table.cell(info, 1, 2, useDonchian ? "✓" : "-", bgcolor=useDonchian ? color.green : color.gray, text_size=size.small)
+    table.cell(info, 2, 2, donchianLong or donchianShort ? "🔔" : "-", text_size=size.small)
+    
+    table.cell(info, 0, 3, "② Squeeze", text_size=size.tiny)
+    table.cell(info, 1, 3, useSqueeze ? "✓" : "-", bgcolor=useSqueeze ? color.green : color.gray, text_size=size.small)
+    table.cell(info, 2, 3, squeeze ? "🔒" : squeezeFired ? "💥" : "-", text_size=size.small)
+    
+    table.cell(info, 0, 4, "③ Pullback", text_size=size.tiny)
+    table.cell(info, 1, 4, usePullback ? "✓" : "-", bgcolor=usePullback ? color.green : color.gray, text_size=size.small)
+    table.cell(info, 2, 4, pullbackLong or pullbackShort ? "🔔" : "-", text_size=size.small)
+    
+    table.cell(info, 0, 5, "④ Inside Bar", text_size=size.tiny)
+    table.cell(info, 1, 5, useInsideBar ? "✓" : "-", bgcolor=useInsideBar ? color.green : color.gray, text_size=size.small)
+    table.cell(info, 2, 5, insideBar ? "📦" : ibLong or ibShort ? "🔔" : "-", text_size=size.small)
+    
+    table.cell(info, 0, 6, "ADX", text_size=size.tiny)
+    table.cell(info, 1, 6, str.tostring(adxValue, "#"), bgcolor=adxOK ? color.green : color.gray, text_size=size.small)
+    table.cell(info, 2, 6, longDI ? "DI+" : "DI-", bgcolor=longDI ? color.green : color.red, text_size=size.small)
+    
+    table.cell(info, 0, 7, "Pyramid", text_size=size.tiny)
+    table.cell(info, 1, 7, str.tostring(pyramidCount) + "/3", bgcolor=pyramidCount > 0 ? color.blue : color.gray, text_size=size.small)
+    table.cell(info, 2, 7, signalType, text_size=size.small)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          ALERTS
+// ═══════════════════════════════════════════════════════════════════════════
+
+alertcondition(longSignal, "Long Signal", "🟢 LONG: {{ticker}}")
+alertcondition(shortSignal, "Short Signal", "🔴 SHORT: {{ticker}}")
+alertcondition(squeezeFired, "Squeeze Fire", "💥 Squeeze Released!")
+alertcondition(defenseActive, "Defense Active", "🛡️ Defense Mode ON")

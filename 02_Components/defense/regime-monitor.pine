@@ -1,0 +1,109 @@
+//@version=5
+indicator("Defense Regime Monitor", overlay=false)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          DEFENSE REGIME MONITOR (인디케이터)
+// 하락 레짐 탐지 전용 모니터링 대시보드
+// 전략과 분리하여 별도 패널로 레짐 상태 확인
+// ═══════════════════════════════════════════════════════════════════════════
+
+// === Regime Settings ===
+smaLen      = input.int(200, "Long SMA", group="Regime")
+emaFast     = input.int(50, "Fast EMA", group="Regime")
+emaSlow     = input.int(200, "Slow EMA", group="Regime")
+donchianLen = input.int(20, "Donchian Length", group="Channel")
+atrLen      = input.int(14, "ATR Length", group="Volatility")
+atrMaLen    = input.int(50, "ATR MA Length", group="Volatility")
+volSpikeMult = input.float(1.5, "Vol Spike Mult", group="Volatility")
+stLen       = input.int(10, "SuperTrend Length", group="SuperTrend")
+stMult      = input.float(3.0, "SuperTrend Mult", group="SuperTrend")
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          CALCULATIONS
+// ═══════════════════════════════════════════════════════════════════════════
+
+// 1. 장기 추세
+sma200 = ta.sma(close, smaLen)
+ema50 = ta.ema(close, emaFast)
+ema200 = ta.ema(close, emaSlow)
+belowSMA = close < sma200 ? -1 : 1
+deathCrossActive = ema50 < ema200 ? -1 : 1
+
+// 2. Donchian
+donchianLow = ta.lowest(low, donchianLen)
+breakdown = close < donchianLow[1] ? -1 : 1
+
+// 3. Volatility
+atr = ta.atr(atrLen)
+atrMA = ta.sma(atr, atrMaLen)
+volSpike = atr > atrMA * volSpikeMult ? -1 : 1
+volRatio = atr / atrMA
+
+// 4. SuperTrend
+[supertrend, direction] = ta.supertrend(stMult, stLen)
+stSignal = direction > 0 ? -1 : 1
+
+// Composite Score (-5 to +5)
+compositeScore = belowSMA + deathCrossActive + breakdown + volSpike + stSignal
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          PLOTTING
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Main composite score
+plot(compositeScore, "Composite Score", color=compositeScore >= 0 ? color.green : color.red, linewidth=3, style=plot.style_columns)
+
+// Threshold lines
+hline(3, "Safe Zone", color=color.green, linestyle=hline.style_dashed)
+hline(0, "Neutral", color=color.gray, linestyle=hline.style_solid)
+hline(-2, "Caution", color=color.orange, linestyle=hline.style_dashed)
+hline(-4, "Danger", color=color.red, linestyle=hline.style_dashed)
+
+// Background
+bgcolor(compositeScore <= -4 ? color.new(color.red, 80) : compositeScore <= -2 ? color.new(color.orange, 85) : compositeScore >= 3 ? color.new(color.green, 90) : na)
+
+// Individual signals (scaled for visibility)
+plot(belowSMA * 0.5, "< SMA200", color=color.new(belowSMA < 0 ? color.red : color.green, 60), style=plot.style_circles)
+plot(deathCrossActive * 0.5 + 0.1, "Death Cross", color=color.new(deathCrossActive < 0 ? color.purple : color.green, 60), style=plot.style_circles)
+plot(stSignal * 0.5 + 0.2, "SuperTrend", color=color.new(stSignal < 0 ? color.orange : color.green, 60), style=plot.style_circles)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          INFO TABLE
+// ═══════════════════════════════════════════════════════════════════════════
+
+var table regime = table.new(position.top_right, 2, 8, border_width=1)
+if barstate.islast
+    // Score Color
+    scoreColor = compositeScore >= 3 ? color.green : compositeScore >= 0 ? color.lime : compositeScore >= -2 ? color.yellow : compositeScore >= -4 ? color.orange : color.red
+    regimeText = compositeScore >= 3 ? "BULL 🚀" : compositeScore >= 0 ? "NEUTRAL" : compositeScore >= -2 ? "CAUTION ⚠️" : compositeScore >= -4 ? "RISK OFF 🔶" : "DANGER 🔴"
+    
+    table.cell(regime, 0, 0, "REGIME", bgcolor=color.navy, text_color=color.white, text_size=size.normal)
+    table.cell(regime, 1, 0, regimeText, bgcolor=scoreColor, text_size=size.normal)
+    
+    table.cell(regime, 0, 1, "Score", text_size=size.small)
+    table.cell(regime, 1, 1, str.tostring(compositeScore) + "/5", bgcolor=scoreColor, text_size=size.small)
+    
+    table.cell(regime, 0, 2, "────", text_size=size.tiny)
+    table.cell(regime, 1, 2, "────", text_size=size.tiny)
+    
+    table.cell(regime, 0, 3, "SMA 200", text_size=size.small)
+    table.cell(regime, 1, 3, belowSMA > 0 ? "ABOVE ✓" : "BELOW ⚠️", bgcolor=belowSMA > 0 ? color.green : color.red, text_size=size.small)
+    
+    table.cell(regime, 0, 4, "MA Cross", text_size=size.small)
+    table.cell(regime, 1, 4, deathCrossActive > 0 ? "GOLDEN ✓" : "DEATH ⚠️", bgcolor=deathCrossActive > 0 ? color.green : color.red, text_size=size.small)
+    
+    table.cell(regime, 0, 5, "Channel", text_size=size.small)
+    table.cell(regime, 1, 5, breakdown > 0 ? "OK ✓" : "BREAK ⚠️", bgcolor=breakdown > 0 ? color.green : color.red, text_size=size.small)
+    
+    table.cell(regime, 0, 6, "Vol Ratio", text_size=size.small)
+    table.cell(regime, 1, 6, str.tostring(volRatio, "#.##") + "x", bgcolor=volSpike < 0 ? color.orange : color.green, text_size=size.small)
+    
+    table.cell(regime, 0, 7, "SuperTrend", text_size=size.small)
+    table.cell(regime, 1, 7, stSignal > 0 ? "BULL ✓" : "BEAR ⚠️", bgcolor=stSignal > 0 ? color.green : color.red, text_size=size.small)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          ALERTS
+// ═══════════════════════════════════════════════════════════════════════════
+
+alertcondition(ta.crossunder(compositeScore, -2), "Regime Caution", "⚠️ 레짐 주의: -2 진입")
+alertcondition(ta.crossunder(compositeScore, -4), "Regime Danger", "🔴 레짐 위험: -4 이하")

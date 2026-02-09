@@ -1,0 +1,675 @@
+//@version=5
+strategy("V6 SHORT - Phase 3E (Chandelier 3.0)", overlay=true, default_qty_type=strategy.percent_of_equity, default_qty_value=100, initial_capital=10000, commission_type=strategy.commission.percent, commission_value=0.1, process_orders_on_close=true, pyramiding=0)  // Phase 3A: pyramiding 1 ??0
+
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+//                      UNIFIED ALPHA V6 - SHORT ONLY
+// ?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�
+// ?�락???�화 ???�용 ?�략
+// ?�짐 게이??+ ?�이브리???�리�?
+//   - Crash Breakdown (추세 추종)
+//   - RSI+BB 과열 ?�돌�?(??��??
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+//                          INPUTS
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+
+// === Asset Type ===
+assetType = input.string("FX", "Asset Type", options=["FX", "Stock"], group="Asset")
+
+// === Short Triggers ===
+shortTriggerCrash = input.bool(true, "Crash Breakdown (추세 추종)", group="Short Trigger")
+shortTriggerRSI   = input.bool(true, "RSI+BB 과열 ?�돌�?(??��??", group="Short Trigger")
+
+// === Short Regime Gate ===
+shortMinRisk = input.int(4, "최소 Risk Count", minval=2, maxval=5, group="Short Regime")  // FINAL: Phase 2A
+useShortSupertrend = input.bool(true, "Supertrend ?�락 ?�수", group="Short Regime")
+useShortADX = input.bool(true, "ADX 추세 강도 ?�수", group="Short Regime")
+
+// === Donchian (for Crash Breakdown) ===
+donchianLen = input.int(20, "Donchian Length", group="Donchian")
+exitLen = input.int(10, "Exit Channel Length", group="Donchian")
+useExitChannel = input.bool(true, "Use Exit Channel", group="Donchian")
+
+// === Bollinger (for RSI+BB) ===
+bbLen = input.int(20, "BB Length", group="Bollinger")
+bbMult = input.float(2.0, "BB Multiplier", group="Bollinger")
+
+// === RSI Settings ===
+rsiLen = input.int(14, "RSI Length", group="RSI")
+rsiOverbought = input.int(70, "RSI Overbought", group="RSI")
+
+// === ADX Filter ===
+adxLen = input.int(14, "ADX Length", group="ADX")
+adxThresh = input.int(20, "ADX Threshold", group="ADX")
+diRatio = input.float(1.2, "DI Ratio (FX only)", group="ADX")
+
+// === Gap Filter ===
+useGapFilter = input.bool(true, "Use Gap Filter", group="Gap")
+maxGapPct = input.float(3.0, "Max Gap %", group="Gap")
+
+// === Defense/Regime Indicators ===
+trendEMA = input.int(55, "Trend EMA", group="Regime")
+smaLong = input.int(200, "Long SMA", group="Regime")
+volSpikeMult = input.float(1.5, "Vol Spike Mult", group="Regime")
+
+// === Short Risk ===
+atrLen = input.int(14, "ATR Length", group="Risk")
+riskShortPct = input.float(0.5, "??Risk %", minval=0.1, maxval=2.0, group="Risk")
+slShortATR = input.float(2.0, "초기 SL (ATR x)", minval=0.5, maxval=3.0, group="Risk")
+tpShortATR = input.float(4.0, "??TP (ATR x)", minval=0.5, maxval=6.0, group="Risk")
+
+// === Phase 3A: Advanced Risk Management ===
+maxLossPerTrade = input.float(100.0, "Max Loss Per Trade (USD)", minval=50.0, maxval=500.0, group="Risk Management")
+useVolTargeting = input.bool(false, "Use Volatility Targeting", group="Risk Management")  // Phase 3B: false
+targetVol = input.float(15.0, "Target Volatility %", minval=5.0, maxval=30.0, group="Risk Management")
+
+// === Chandelier Exit ===
+chandelierK = input.float(3.0, "Chandelier ATR Mult", minval=1.0, maxval=5.0, group="Chandelier Exit")
+useChandelier = input.bool(true, "Use Chandelier Exit", group="Chandelier Exit")
+
+// === Short Trailing (기존 방식 - Chandelier?� 별개) ===
+useShortTrail = input.bool(false, "기존 Trailing ?�용", group="Trailing (Legacy)")
+trailShortATR = input.float(1.0, "??Trail ATR", minval=0.5, maxval=2.0, group="Trailing (Legacy)")
+trailShortActivate = input.float(1.0, "??Trail ?�성??ATR", group="Trailing (Legacy)")
+
+// === Short Regime Exit ===
+shortRegimeExitEMA = input.bool(true, "EMA55 ?�복 ??�?��", group="Exit")
+shortRegimeExitST = input.bool(true, "Supertrend ?�승 ??�?��", group="Exit")
+
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+//                          CORE CALCULATIONS
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+
+atr = ta.atr(atrLen)
+ema55 = ta.ema(close, trendEMA)
+ema50 = ta.ema(close, 50)
+sma200 = ta.sma(close, smaLong)
+rsi = ta.rsi(close, rsiLen)
+
+// ADX/DI
+[diPlus, diMinus, adxValue] = ta.dmi(adxLen, adxLen)
+
+// Gap Detection
+gapPct = math.abs((open - close[1]) / close[1] * 100)
+noGap = not useGapFilter or gapPct < maxGapPct
+
+// Donchian
+upperDC = ta.highest(high, donchianLen)
+lowerDC = ta.lowest(low, donchianLen)
+exitUpper = ta.highest(high, exitLen)
+
+// Bollinger Bands
+bbBasis = ta.sma(close, bbLen)
+bbDev = ta.stdev(close, bbLen) * bbMult
+bbUpper = bbBasis + bbDev
+bbLower = bbBasis - bbDev
+
+// Supertrend
+[st, stDir] = ta.supertrend(3.0, 10)
+stBearish = stDir > 0
+stBullish = stDir < 0
+
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+//                          REGIME FILTERS
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+
+isFX = assetType == "FX"
+shortDIOK = isFX ? (diMinus > diPlus * diRatio) : (diMinus > diPlus)
+
+// Defense Layer / Risk Count
+belowSMA200 = close < sma200
+atrMA = ta.sma(atr, 50)
+volSpike = atr > atrMA * volSpikeMult
+deathCross = ema50 < sma200
+donchianBreakdown = close < lowerDC[1]
+
+// Risk Count (5�?
+riskCount = (belowSMA200 ? 1 : 0) + (volSpike ? 1 : 0) + (stBearish ? 1 : 0) + (deathCross ? 1 : 0) + (donchianBreakdown ? 1 : 0)
+
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+//                       ???�짐 게이??
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+
+// 구조???�락 ?�짐
+adxOK = adxValue > adxThresh
+shortRegimeStructure = belowSMA200 and (not useShortSupertrend or stBearish) and (not useShortADX or (adxOK and shortDIOK))
+
+// 리스???�호 충족
+shortRegimeRisk = riskCount >= shortMinRisk
+
+// 최종 ???�짐 게이???�과
+shortRegimeGate = shortRegimeStructure and shortRegimeRisk
+
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+//                       ??SIGNAL GENERATION
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+
+// ?�리�?1: Crash Breakdown (추세 추종)
+crashBreakdown = shortTriggerCrash and low < lowerDC[1]
+
+// ?�리�?2: RSI+BB 과열 ?�돌�?(??��??
+rsiWasOverbought = rsi[1] > rsiOverbought
+rsiFalling = rsi < rsi[1]
+bbUpperTouch = high > bbUpper
+bbReenter = close < bbUpper
+bearCandle = close < open
+
+rsibbShort = shortTriggerRSI and rsiWasOverbought and rsiFalling and bbUpperTouch and bbReenter and bearCandle
+
+// ???�그??= ?�짐 게이??+ (?�리�?1 OR ?�리�?2)
+shortSignal = shortRegimeGate and (crashBreakdown or rsibbShort) and noGap
+
+// Signal Type
+var string signalType = ""
+if crashBreakdown and shortRegimeGate
+    signalType := "CB"
+if rsibbShort and shortRegimeGate
+    signalType := "RB"
+
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+//                          STATE & POSITION
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+
+var float entryPrice = na
+var float stopPrice = na
+var float tpPrice = na
+var float trailPrice = na
+var bool trailingActive = false
+var float lowestSinceEntry = na  // Chandelier: 진입 ??최�?가 추적
+
+inShort = strategy.position_size < 0
+
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+//                   PHASE 3A: VOLATILITY TARGETING
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+
+// ?�재 변?�성 계산 (?�간 ?�익�??��??�차)
+returns = ta.change(close) / close[1]
+currentVol = ta.stdev(returns, 20) * math.sqrt(252) * 100  // ?�간??
+
+// Vol Scalar
+volScalar = useVolTargeting and currentVol > 0 ? targetVol / currentVol : 1.0
+
+// ?�적 리스??조정
+adjustedRiskPct = riskShortPct * volScalar
+
+// Position Sizing
+dollarRiskShort = strategy.equity * adjustedRiskPct / 100
+stopDistanceShort = atr * slShortATR
+
+// Phase 3A: Max Loss Per Trade ?�한
+maxUnits = stopDistanceShort > 0 ? maxLossPerTrade / stopDistanceShort : 1
+baseUnits = stopDistanceShort > 0 ? dollarRiskShort / stopDistanceShort : 1
+
+// 최종 ?��????�기 (???�약 �??��? �?
+unitSizeShort = math.min(baseUnits, maxUnits)
+
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+//                          SHORT ENTRIES
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+
+if shortSignal and not inShort
+    strategy.entry("Short", strategy.short, qty=unitSizeShort, comment=signalType)
+    entryPrice := close
+    stopPrice := close + stopDistanceShort
+    tpPrice := close - (atr * tpShortATR)
+    trailPrice := na
+    trailingActive := false
+    lowestSinceEntry := low  // Chandelier: 초기??
+
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+//                          CHANDELIER EXIT (?�적 ?�레?�링)
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+
+if inShort and useChandelier
+    // 최�?가 추적
+    lowestSinceEntry := math.min(lowestSinceEntry, low)
+    
+    // Chandelier Stop: 최�?가 + ATR × k
+    chandelierStop = lowestSinceEntry + (atr * chandelierK)
+    
+    // 초기 SL�?Chandelier �????�리??�??�용
+    stopPrice := math.min(stopPrice, chandelierStop)
+
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+//                          LEGACY TRAILING STOP (?�택)
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+
+if useShortTrail and inShort and not useChandelier
+    profitATR = (entryPrice - close) / atr
+    if profitATR >= trailShortActivate
+        trailingActive := true
+    if trailingActive
+        newTrail = close + (atr * trailShortATR)
+        trailPrice := na(trailPrice) ? newTrail : math.min(trailPrice, newTrail)
+        stopPrice := math.min(stopPrice, trailPrice)
+
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+//                          SHORT EXITS
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+
+// ?�드 ?�톱 (Chandelier ?�는 Legacy)
+if inShort and high >= stopPrice
+    exitComment = useChandelier ? "CHAND" : (trailingActive ? "TRAIL" : "SL")
+    strategy.close_all(comment=exitComment)
+    entryPrice := na
+    trailingActive := false
+    lowestSinceEntry := na
+
+// ?�익 ?�현
+if inShort and low <= tpPrice
+    strategy.close_all(comment="TP")
+    entryPrice := na
+    lowestSinceEntry := na
+
+// Exit Channel
+if inShort and useExitChannel and high > exitUpper[1]
+    strategy.close_all(comment="CH Exit")
+    entryPrice := na
+    trailingActive := false
+    lowestSinceEntry := na
+
+// ?�짐 ?�탈 �?��
+regimeExitEMA = shortRegimeExitEMA and close > ema55
+regimeExitST = shortRegimeExitST and stBullish
+shortRegimeExit = regimeExitEMA or regimeExitST
+
+if inShort and shortRegimeExit
+    exitComment = regimeExitEMA ? "REG:EMA" : "REG:ST"
+    strategy.close_all(comment=exitComment)
+    entryPrice := na
+    trailingActive := false
+    lowestSinceEntry := na
+
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+//                          ALERTS
+// ?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═?�═??
+
+alertcondition(shortSignal, "Short Signal", "?�� SHORT: {{ticker}} [{{interval}}]")
+alertcondition(shortRegimeGate and not shortRegimeGate[1], "Short Gate Open", "?�� SHORT GATE: {{ticker}}")
+alertcondition(trailingActive and not trailingActive[1], "Trail Active", "?�� Trail Active: {{ticker}}")
+
+
+411.11USD+13.90+3.50%
+
+Tesla, Inc. engages in the design, development, manufacture, and sale of electric vehicles and energy generation and storage systems. It operates through the Automotive and Energy Generation and Storage segments. The Automotive segment includes the design, development, manufacture, sale, and lease of electric vehicles as well as sales of automotive regulatory credits. The Energy Generation and Storage segment is involved in the design, manufacture, installation, sale, and lease of solar energy generation, energy storage products, and related services and sales of solar energy systems incentives. The company was founded by Jeffrey B. Straubel, Elon Reeve Musk, Martin Eberhard, and Marc Tarpenning on July 1, 2003 and is headquartered in Austin, TX.
+초기 자본금
+	
+10,000.00
+USD
+				
+미실현 손익
+	
+0
+USD
+0.00%
+				
+순손익
+	
+−123.01
+USD
+−1.23%
+	
+0
+USD
+0.00%
+	
+−123.01
+USD
+−1.23%
+		
+총수익
+	
+1,042.05
+USD
+10.42%
+	
+0
+USD
+0.00%
+	
+1,042.05
+USD
+10.42%
+		
+총손실
+	
+1,165.07
+USD
+11.65%
+	
+0
+USD
+0.00%
+	
+1,165.07
+USD
+11.65%
+		
+수익지수
+	
+0.894
+	
+—
+	
+0.894
+		
+지불된 수수료
+	
+77.60
+USD
+	
+0
+USD
+	
+77.60
+USD
+		
+기대 수익
+	
+−2.67
+USD
+	
+0
+USD
+	
+−2.67
+USD
+		
+매수 후 보유 수익
+	
++160,854.00
+USD
++1,608.54%
+				
+매수 후 보유 수익률 %
+	
+1,608.97%
+				
+전략 초과 수익률
+	
+−160,977.01
+USD
+				
+샤프 레이쇼
+	
+−0.391
+				
+소티노 레이쇼
+	
+−0.418
+				
+총 거래횟수
+	
+46
+	
+0
+	
+46
+		
+전체 미청산 거래
+	
+0
+	
+0
+	
+0
+		
+수익 거래
+	
+17
+	
+0
+	
+17
+		
+손실 거래
+	
+29
+	
+0
+	
+29
+		
+승률
+	
+36.96%
+	
+—
+	
+36.96%
+		
+평균 손익
+	
+−2.67
+USD
+−0.19%
+	
+—
+	
+−2.67
+USD
+−0.19%
+		
+평균수익거래
+	
+61.30
+USD
+8.12%
+	
+—
+	
+61.30
+USD
+8.12%
+		
+평균손실거래
+	
+40.17
+USD
+5.06%
+	
+—
+	
+40.17
+USD
+5.06%
+		
+평균수익 / 평균손실 비율
+	
+1.526
+	
+—
+	
+1.526
+		
+최대 수익 거래
+	
+98.03
+USD
+	
+—
+	
+98.03
+USD
+		
+최대 수익 거래 퍼센트
+	
+17.02%
+	
+—
+	
+17.02%
+		
+총 이익 대비 최대 이익 거래 비율 %
+	
+9.41%
+	
+0.00%
+	
+9.41%
+		
+최대 손실 거래
+	
+210.66
+USD
+	
+—
+	
+210.66
+USD
+		
+최대 손실 거래 퍼센트
+	
+18.67%
+	
+—
+	
+18.67%
+		
+총 손실 대비 최대 손실 거래 비율 %
+	
+18.08%
+	
+0.00%
+	
+18.08%
+		
+거래시 평균 봉 개수
+	
+10
+	
+0
+	
+10
+		
+수익 거래시 평균 봉 개수
+	
+14
+	
+0
+	
+14
+		
+손실 거래시 평균 봉 개수
+	
+8
+	
+0
+	
+8
+		
+연간 수익률 (CAGR)
+	
+−0.20%
+	
+0.00%
+	
+−0.20%
+		
+초기 자본 수익률
+	
+−1.23%
+	
+0.00%
+	
+−1.23%
+		
+필요한 계좌 규모
+	
+314.60
+USD
+				
+계좌 규모 대비 필요한 수익률
+	
+−39.10%
+	
+0.00%
+	
+−39.10%
+		
+최대 손실 대비 순이익 비율 %
+	
+−58.39%
+	
+0.00%
+	
+−58.39%
+		
+평균 사용 마진
+	
+0
+USD
+				
+최대 사용 마진
+	
+0
+USD
+				
+마진 효율성
+	
+0
+USD
+				
+마진 콜
+	
+0
+				
+평균 자본 상승 기간 (종가 기준)
+	
+429 일
+				
+평균 자본 상승폭 (종가 기준)
+	
+189.01
+USD
+1.89%
+				
+최대 자본 상승폭 (종가 기준)
+	
+309.59
+USD
+3.10%
+				
+최대 자본 상승폭 (분봉 기준)
+	
+343.31
+USD
+3.39%
+				
+초기 자본 대비 최대 자본 상승폭 비율 (분봉 기준)
+	
+3.43%
+				
+평균 자본 인하 기간 (종가 기준)
+	
+372 일
+				
+평균 자본 인하폭 (종가 기준)
+	
+271.15
+USD
+2.71%
+				
+최대 자본 인하폭 (종가 기준)
+	
+272.63
+USD
+2.73%
+				
+최대 자본 인하폭 (분봉 기준)
+	
+314.60
+USD
+3.13%
+				
+초기 자본 대비 최대 자본 인하 비율 (분봉 기준)
+	
+3.15%
+				
+최대 자본 인하 대비 수익률
+	
+−0.39
+USD
+			

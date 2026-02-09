@@ -1,0 +1,283 @@
+//@version=5
+strategy("Unified Alpha V3 (Long Only)", overlay=true, default_qty_type=strategy.percent_of_equity, default_qty_value=100, initial_capital=10000, commission_type=strategy.commission.percent, commission_value=0.1, process_orders_on_close=true, pyramiding=4)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          UNIFIED ALPHA V3 - LONG ONLY
+// 숏 완전 제거 버전 (롱 전용)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          INPUTS
+// ═══════════════════════════════════════════════════════════════════════════
+
+// === Asset Type ===
+assetType = input.string("FX", "Asset Type", options=["FX", "Stock"], group="Asset")
+
+// === Signal Selection ===
+useDonchian   = input.bool(true, "① Donchian Breakout", group="Signals")
+useSqueeze    = input.bool(true, "② BB Squeeze Breakout", group="Signals")
+usePullback   = input.bool(true, "③ Pullback to EMA", group="Signals")
+useInsideBar  = input.bool(false, "④ Inside Bar Breakout", group="Signals")
+
+// === Donchian ===
+donchianLen   = input.int(20, "Donchian Length", group="Donchian")
+exitLen       = input.int(10, "Exit Channel Length", group="Donchian")
+useExitChannel = input.bool(true, "Use Exit Channel", group="Donchian")
+
+// === Bollinger / Squeeze ===
+bbLen         = input.int(20, "BB Length", group="Squeeze")
+bbMult        = input.float(2.0, "BB Multiplier", group="Squeeze")
+kcLen         = input.int(20, "Keltner Length", group="Squeeze")
+kcMult        = input.float(1.5, "Keltner Multiplier", group="Squeeze")
+squeezeBars   = input.int(2, "Min Squeeze Bars", group="Squeeze")
+
+// === Pullback ===
+pullbackEMA   = input.int(21, "Pullback EMA", group="Pullback")
+pullbackDepth = input.float(1.0, "Pullback ATR Depth", group="Pullback")
+pullbackBounce = input.bool(true, "Require Bounce Candle", group="Pullback")
+
+// === Trend Filter ===
+trendEMA      = input.int(55, "Trend EMA", group="Trend")
+useTrendFilter = input.bool(true, "Use Trend Filter", group="Trend")
+
+// === ADX Filter ===
+adxLen        = input.int(14, "ADX Length", group="ADX")
+adxThresh     = input.int(20, "ADX Threshold", group="ADX")
+diRatio       = input.float(1.2, "DI Ratio (FX only)", group="ADX")
+
+// === Gap Filter ===
+useGapFilter  = input.bool(true, "Use Gap Filter", group="Gap")
+maxGapPct     = input.float(3.0, "Max Gap %", group="Gap")
+
+// === Defense Layer ===
+useDefense    = input.bool(true, "Use Defense Layer", group="Defense")
+smaLong       = input.int(200, "Long SMA", group="Defense")
+volSpikeMult  = input.float(1.5, "Vol Spike Mult", group="Defense")
+
+// === Risk ===
+atrLen        = input.int(14, "ATR Length", group="Risk")
+slMult        = input.float(2.0, "Stop Loss (ATR x)", group="Risk")
+tpMult        = input.float(3.0, "Take Profit (ATR x)", group="Risk")
+riskPercent   = input.float(2.0, "Risk %", group="Risk")
+
+// === Pyramiding ===
+usePyramid    = input.bool(true, "Enable Pyramiding", group="Pyramid")
+pyramidATR    = input.float(0.5, "Pyramid ATR Interval", group="Pyramid")
+maxUnits      = input.int(4, "Max Units", group="Pyramid")
+
+// === Trailing Stop ===
+useTrailing   = input.bool(true, "Use Trailing Stop", group="Trailing")
+trailATR      = input.float(2.5, "Trail ATR Distance", group="Trailing")
+trailActivate = input.float(1.5, "Activate After ATR Profit", group="Trailing")
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          CORE CALCULATIONS
+// ═══════════════════════════════════════════════════════════════════════════
+
+atr = ta.atr(atrLen)
+ema55 = ta.ema(close, trendEMA)
+ema21 = ta.ema(close, pullbackEMA)
+ema50 = ta.ema(close, 50)
+sma200 = ta.sma(close, smaLong)
+
+// ADX/DI
+[diPlus, diMinus, adxValue] = ta.dmi(adxLen, adxLen)
+
+// Gap Detection
+gapPct = math.abs((open - close[1]) / close[1] * 100)
+noGap = not useGapFilter or gapPct < maxGapPct
+
+// Donchian
+upperDC = ta.highest(high, donchianLen)
+lowerDC = ta.lowest(low, donchianLen)
+exitLower = ta.lowest(low, exitLen)
+
+// Bollinger Bands
+bbBasis = ta.sma(close, bbLen)
+bbDev = ta.stdev(close, bbLen) * bbMult
+bbUpper = bbBasis + bbDev
+bbLower = bbBasis - bbDev
+
+// Keltner Channel
+kcBasis = ta.ema(close, kcLen)
+kcRange = ta.atr(kcLen) * kcMult
+kcUpper = kcBasis + kcRange
+kcLower = kcBasis - kcRange
+
+// Squeeze Detection
+squeeze = bbLower > kcLower and bbUpper < kcUpper
+squeezeCount = ta.barssince(not squeeze)
+squeezeLongEnough = squeezeCount >= squeezeBars
+squeezeOff = not squeeze
+squeezeFired = squeeze[1] and squeezeOff and squeezeLongEnough[1]
+
+// Inside Bar
+insideBar = high < high[1] and low > low[1]
+insideBarBreakUp = insideBar[1] and close > high[1]
+
+// Supertrend (Defense용)
+[st, stDir] = ta.supertrend(3.0, 10)
+stBearish = stDir > 0
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          TREND & REGIME FILTERS
+// ═══════════════════════════════════════════════════════════════════════════
+
+isFX = assetType == "FX"
+effectiveSlMult = isFX ? slMult : slMult * 1.25
+
+bullTrend = not useTrendFilter or close > ema55
+adxOK = adxValue > adxThresh
+longDIOK = isFX ? (diPlus > diMinus * diRatio) : (diPlus > diMinus)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                       DEFENSE LAYER (롱 보호)
+// ═══════════════════════════════════════════════════════════════════════════
+
+belowSMA200 = close < sma200
+atrMA = ta.sma(atr, 50)
+volSpike = atr > atrMA * volSpikeMult
+deathCross = ema50 < sma200
+donchianBreakdown = close < lowerDC[1]
+
+// Risk Count
+riskCount = (belowSMA200 ? 1 : 0) + (volSpike ? 1 : 0) + (stBearish ? 1 : 0) + (deathCross ? 1 : 0) + (donchianBreakdown ? 1 : 0)
+
+// Defense Levels
+defenseActive = useDefense and riskCount >= 4
+caution = useDefense and riskCount >= 3
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          SIGNAL GENERATION
+// ═══════════════════════════════════════════════════════════════════════════
+
+// 1. Donchian Breakout
+donchianLong = useDonchian and high > upperDC[1] and bullTrend and adxOK and longDIOK and noGap
+
+// 2. Bollinger Squeeze Breakout
+squeezeLong = useSqueeze and squeezeFired and close > bbUpper[1] and bullTrend and noGap
+
+// 3. Pullback to EMA
+pullbackZoneLong = low < ema21 and low > ema21 - (atr * pullbackDepth)
+bounceUp = close > open and close > ema21
+pullbackLong = usePullback and pullbackZoneLong and bullTrend and ta.rising(ema55, 5) and (not pullbackBounce or bounceUp) and noGap
+
+// 4. Inside Bar Breakout
+ibLong = useInsideBar and insideBarBreakUp and bullTrend and adxOK and noGap
+
+// Combined Long Signal
+longSignal = (donchianLong or squeezeLong or pullbackLong or ibLong) and not defenseActive
+
+// Signal Type
+var string signalType = ""
+if donchianLong
+    signalType := "DC"
+if squeezeLong
+    signalType := "SQ"
+if pullbackLong
+    signalType := "PB"
+if ibLong
+    signalType := "IB"
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          STATE & POSITION
+// ═══════════════════════════════════════════════════════════════════════════
+
+var float entryPrice = na
+var float lastPyramidPrice = na
+var float stopPrice = na
+var float tpPrice = na
+var float trailPrice = na
+var int pyramidCount = 0
+var bool trailingActive = false
+
+inLong = strategy.position_size > 0
+
+// Position Sizing
+dollarRisk = strategy.equity * riskPercent / 100
+stopDistance = atr * effectiveSlMult
+unitSize = stopDistance > 0 ? dollarRisk / stopDistance : 1
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          ENTRIES
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Long Entry
+if longSignal and not inLong and not caution
+    strategy.entry("Long", strategy.long, qty=unitSize, comment=signalType)
+    entryPrice := close
+    lastPyramidPrice := close
+    stopPrice := close - stopDistance
+    tpPrice := close + (atr * tpMult)
+    trailPrice := na
+    pyramidCount := 1
+    trailingActive := false
+
+// Pyramid Long
+if inLong and usePyramid and pyramidCount < maxUnits
+    pyramidTrigger = close >= lastPyramidPrice + (atr * pyramidATR)
+    if pyramidTrigger and longSignal
+        strategy.entry("Long+" + str.tostring(pyramidCount), strategy.long, qty=unitSize, comment="+" + signalType)
+        pyramidCount := pyramidCount + 1
+        lastPyramidPrice := close
+        stopPrice := math.max(stopPrice, close - stopDistance)
+        tpPrice := close + (atr * tpMult)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          TRAILING STOP
+// ═══════════════════════════════════════════════════════════════════════════
+
+if useTrailing and inLong
+    profitATR = (close - entryPrice) / atr
+    if profitATR >= trailActivate
+        trailingActive := true
+    if trailingActive
+        newTrail = close - (atr * trailATR)
+        trailPrice := na(trailPrice) ? newTrail : math.max(trailPrice, newTrail)
+        stopPrice := math.max(stopPrice, trailPrice)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          DEFENSE ACTIONS
+// ═══════════════════════════════════════════════════════════════════════════
+
+if inLong and defenseActive
+    strategy.close_all(comment="DEF EXIT")
+    entryPrice := na
+    stopPrice := na
+    tpPrice := na
+    trailPrice := na
+    pyramidCount := 0
+    trailingActive := false
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          EXITS
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Stop Loss
+if inLong and low <= stopPrice
+    strategy.close_all(comment=trailingActive ? "TRAIL" : "SL")
+    entryPrice := na
+    pyramidCount := 0
+    trailingActive := false
+
+// Take Profit
+if inLong and high >= tpPrice and not trailingActive
+    strategy.close_all(comment="TP")
+    entryPrice := na
+    pyramidCount := 0
+
+// Exit Channel
+if inLong and useExitChannel and low < exitLower[1]
+    strategy.close_all(comment="CH Exit")
+    entryPrice := na
+    pyramidCount := 0
+    trailingActive := false
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          ALERTS
+// ═══════════════════════════════════════════════════════════════════════════
+
+alertcondition(longSignal, "Long Signal", "🟢 LONG: {{ticker}} [{{interval}}]")
+alertcondition(squeezeFired, "Squeeze Fire", "💥 Squeeze Released! {{ticker}}")
+alertcondition(defenseActive and not defenseActive[1], "Defense ON", "🛡️ DEFENSE MODE: {{ticker}}")
+alertcondition(trailingActive and not trailingActive[1], "Trail Active", "📈 Trailing Stop Activated: {{ticker}}")

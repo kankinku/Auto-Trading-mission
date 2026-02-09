@@ -1,0 +1,144 @@
+//@version=5
+strategy("Trend Following Strategy", overlay=true, default_qty_type=strategy.percent_of_equity, default_qty_value=100, initial_capital=10000, commission_type=strategy.commission.percent, commission_value=0.1, process_orders_on_close=true)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          INPUT SETTINGS
+// ═══════════════════════════════════════════════════════════════════════════
+
+adxLen      = input.int(14, "ADX Length", group="Regime Detection")
+adxThresh   = input.int(25, "ADX Threshold", group="Regime Detection")
+
+ema1Len = input.int(8,  "EMA 1 (Fast)", group="EMA Settings")
+ema2Len = input.int(14, "EMA 2", group="EMA Settings")
+ema3Len = input.int(21, "EMA 3", group="EMA Settings")
+ema4Len = input.int(55, "EMA 4 (Slow)", group="EMA Settings")
+
+maGapThresh = input.float(2.0, "MA Gap Threshold (%)", group="Entry Filters")
+adrThresh   = input.float(2.0, "ADR Threshold (%)", group="Entry Filters")
+minConditions = input.int(5, "Min Conditions (1-9)", minval=1, maxval=9, group="Entry Filters")
+confirmBars = input.int(2, "Confirm Bars", minval=1, maxval=5, group="Entry Filters")
+
+atrLen      = input.int(14, "ATR Length", group="Risk Management")
+slMult      = input.float(2.0, "Stop Loss (ATR x)", group="Risk Management")
+tp1Mult     = input.float(2.0, "TP1 (ATR x)", group="Risk Management")
+tp2Mult     = input.float(4.0, "TP2 (ATR x)", group="Risk Management")
+useTrailSL  = input.bool(true, "Use Trailing Stop", group="Risk Management")
+
+entryPrice  = input.string("Close", "Entry at", options=["Close", "Next Open"], group="Execution")
+showEMAs    = input.bool(true, "Show EMAs", group="Display")
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          CORE CALCULATIONS
+// ═══════════════════════════════════════════════════════════════════════════
+
+[diPlus, diMinus, adxValue] = ta.dmi(adxLen, adxLen)
+ema1 = ta.ema(close, ema1Len)
+ema2 = ta.ema(close, ema2Len)
+ema3 = ta.ema(close, ema3Len)
+ema4 = ta.ema(close, ema4Len)
+atr = ta.atr(atrLen)
+adr = ta.sma(high - low, 14) / ta.sma(close, 14) * 100
+
+isTrending = adxValue > adxThresh
+isBullish  = diPlus > diMinus
+isBearish  = diMinus > diPlus
+
+bullishAlign = (ema1 > ema2) and (ema2 > ema3) and (ema3 > ema4)
+bearishAlign = (ema1 < ema2) and (ema2 < ema3) and (ema3 < ema4)
+ema1Rising = ema1 > ema1[1]
+priceAboveEma2 = close > ema2
+priceAboveEma3 = close > ema3
+maGap = math.abs((close - ema4) / ema4 * 100)
+
+// Conditions
+cond_emaDir    = bullishAlign and ema1Rising
+cond_ema14Sup  = priceAboveEma2 and priceAboveEma3
+cond_adx       = adxValue > adxThresh
+cond_maGap     = maGap > maGapThresh
+cond_adr       = adr > adrThresh
+cond_manual1   = true
+cond_manual2   = true
+cond_manual3   = true
+cond_manual4   = true
+
+conditionsMet = (cond_emaDir ? 1 : 0) + (cond_ema14Sup ? 1 : 0) + (cond_adx ? 1 : 0) + (cond_maGap ? 1 : 0) + (cond_adr ? 1 : 0) + (cond_manual1 ? 1 : 0) + (cond_manual2 ? 1 : 0) + (cond_manual3 ? 1 : 0) + (cond_manual4 ? 1 : 0)
+rawBuySignal = conditionsMet >= minConditions and isBullish and isTrending
+
+// Confirmation
+var int confirmCount = 0
+if rawBuySignal
+    confirmCount := confirmCount + 1
+else
+    confirmCount := 0
+
+confirmedBuy = confirmCount >= confirmBars
+
+// For "Next Open" mode, delay by 1 bar
+buyAtClose = entryPrice == "Close" ? confirmedBuy : confirmedBuy[1]
+
+// Short conditions
+rawShortSignal = conditionsMet >= minConditions and isBearish and isTrending and bearishAlign
+var int shortConfirmCount = 0
+if rawShortSignal
+    shortConfirmCount := shortConfirmCount + 1
+else
+    shortConfirmCount := 0
+confirmedShort = shortConfirmCount >= confirmBars
+shortAtClose = entryPrice == "Close" ? confirmedShort : confirmedShort[1]
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          STRATEGY LOGIC
+// ═══════════════════════════════════════════════════════════════════════════
+
+inLong = strategy.position_size > 0
+inShort = strategy.position_size < 0
+
+// Entry
+if buyAtClose and not inLong
+    strategy.entry("Long", strategy.long)
+
+if shortAtClose and not inShort
+    strategy.entry("Short", strategy.short)
+
+// Exit with SL/TP
+longSL = strategy.position_avg_price - (atr * slMult)
+longTP1 = strategy.position_avg_price + (atr * tp1Mult)
+longTP2 = strategy.position_avg_price + (atr * tp2Mult)
+
+shortSL = strategy.position_avg_price + (atr * slMult)
+shortTP1 = strategy.position_avg_price - (atr * tp1Mult)
+shortTP2 = strategy.position_avg_price - (atr * tp2Mult)
+
+if inLong
+    if useTrailSL
+        strategy.exit("Long Exit", "Long", stop=longSL, limit=longTP2, trail_points=atr * tp1Mult / syminfo.mintick, trail_offset=atr * slMult / syminfo.mintick)
+    else
+        strategy.exit("Long Exit", "Long", stop=longSL, limit=longTP2)
+    if close < ema3
+        strategy.close("Long", comment="EMA Break")
+
+if inShort
+    if useTrailSL
+        strategy.exit("Short Exit", "Short", stop=shortSL, limit=shortTP2, trail_points=atr * tp1Mult / syminfo.mintick, trail_offset=atr * slMult / syminfo.mintick)
+    else
+        strategy.exit("Short Exit", "Short", stop=shortSL, limit=shortTP2)
+    if close > ema3
+        strategy.close("Short", comment="EMA Break")
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          PLOTTING
+// ═══════════════════════════════════════════════════════════════════════════
+
+plot(showEMAs ? ema1 : na, "EMA 8",  color=color.blue, linewidth=1)
+plot(showEMAs ? ema2 : na, "EMA 14", color=color.orange, linewidth=1)
+plot(showEMAs ? ema3 : na, "EMA 21", color=color.purple, linewidth=2)
+plot(showEMAs ? ema4 : na, "EMA 55", color=color.gray, linewidth=1)
+
+plot(inLong ? longSL : na, "Long SL", color=color.red, style=plot.style_linebr, linewidth=1)
+plot(inLong ? longTP2 : na, "Long TP", color=color.green, style=plot.style_linebr, linewidth=1)
+plot(inShort ? shortSL : na, "Short SL", color=color.red, style=plot.style_linebr, linewidth=1)
+plot(inShort ? shortTP2 : na, "Short TP", color=color.green, style=plot.style_linebr, linewidth=1)
+
+bgcolor(buyAtClose ? color.new(color.green, 90) : shortAtClose ? color.new(color.red, 90) : na)
+
+// 합격 10개의 자산에서 거래 횟수는 조금 적어도 수익률 꾸준히 200% 이상 유지

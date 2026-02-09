@@ -1,0 +1,23 @@
+//@version=5
+strategy("Unified Alpha V6 - SHORT ONLY - Phase 3D", overlay=true, default_qty_type=strategy.percent_of_equity, default_qty_value=100, initial_capital=10000, commission_type=strategy.commission.percent, commission_value=0.1, process_orders_on_close=true, pyramiding=0)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                      PHASE 3D: TP 축소 (4.0 → 3.0 ATR)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// === Short Risk ===
+atrLen = input.int(14, "ATR Length", group="Risk")
+riskShortPct = input.float(0.5, "숏 Risk %", minval=0.1, maxval=2.0, group="Risk")
+slShortATR = input.float(2.0, "초기 SL (ATR x)", minval=0.5, maxval=3.0, group="Risk")
+tpShortATR = input.float(3.0, "숏 TP (ATR x)", minval=0.5, maxval=6.0, group="Risk")  // Phase 3D: 4.0 → 3.0
+
+// === Short Regime Gate ===
+shortMinRisk = input.int(4, "최소 Risk Count", minval=2, maxval=5, group="Short Regime")
+useShortSupertrend = input.bool(true, "Supertrend 하락 필수", group="Short Regime")
+useShortADX = input.bool(true, "ADX 추세 강도 필수", group="Short Regime")
+
+// === Chandelier Exit ===
+chandelierK = input.float(2.5, "Chandelier ATR Mult", minval=1.0, maxval=5.0, group="Chandelier Exit")
+useChandelier = input.bool(true, "Use Chandelier Exit", group="Chandelier Exit")
+
+// 나머지 코드는 Phase 2A와 동일

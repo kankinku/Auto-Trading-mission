@@ -1,0 +1,453 @@
+//@version=5
+strategy("Unified Alpha V3", overlay=true, default_qty_type=strategy.percent_of_equity, default_qty_value=100, initial_capital=10000, commission_type=strategy.commission.percent, commission_value=0.1, process_orders_on_close=true, pyramiding=4)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          UNIFIED ALPHA V3 - 레짐 기반 숏 전략
+// V2 → V3 수정사항:
+// ───────────────────────────────────────────────────────────────────────────
+// [롱] 기존 멀티시그널 전략 유지
+// [숏] 완전 재설계: "레짐 게이트 + 트리거 진입"
+//   1. ✅ 숏 레짐 게이트: riskCount >= N 동시 충족 시에만 진입 허용
+//   2. ✅ 숏 트리거: Crash Breakdown(기본) / Retest-Fail(옵션)
+//   3. ✅ 숏 리스크 관리: 타이트한 SL/TP, 작은 사이즈
+//   4. ✅ 숏 레짐 이탈 청산: close > EMA55 or Supertrend bullish
+//   5. ✅ 숏 피라미딩 비활성화(기본)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          INPUTS
+// ═══════════════════════════════════════════════════════════════════════════
+
+// === Asset Type ===
+assetType = input.string("FX", "Asset Type", options=["FX", "Stock"], group="Asset")
+
+// === 롱 Signal Selection ===
+useDonchian   = input.bool(true, "① Donchian Breakout", group="Long Signals")
+useSqueeze    = input.bool(true, "② BB Squeeze Breakout", group="Long Signals")
+usePullback   = input.bool(true, "③ Pullback to EMA", group="Long Signals")
+useInsideBar  = input.bool(false, "④ Inside Bar Breakout", group="Long Signals")
+
+// === Donchian ===
+donchianLen   = input.int(20, "Donchian Length", group="Donchian")
+exitLen       = input.int(10, "Exit Channel Length", group="Donchian")
+useExitChannel = input.bool(true, "Use Exit Channel", group="Donchian")
+
+// === Bollinger / Squeeze ===
+bbLen         = input.int(20, "BB Length", group="Squeeze")
+bbMult        = input.float(2.0, "BB Multiplier", group="Squeeze")
+kcLen         = input.int(20, "Keltner Length", group="Squeeze")
+kcMult        = input.float(1.5, "Keltner Multiplier", group="Squeeze")
+squeezeBars   = input.int(2, "Min Squeeze Bars", group="Squeeze")
+
+// === Pullback ===
+pullbackEMA   = input.int(21, "Pullback EMA", group="Pullback")
+pullbackDepth = input.float(1.0, "Pullback ATR Depth", group="Pullback")
+pullbackBounce = input.bool(true, "Require Bounce Candle", group="Pullback")
+
+// === Trend Filter ===
+trendEMA      = input.int(55, "Trend EMA", group="Trend")
+useTrendFilter = input.bool(true, "Use Trend Filter", group="Trend")
+
+// === ADX Filter ===
+adxLen        = input.int(14, "ADX Length", group="ADX")
+adxThresh     = input.int(20, "ADX Threshold", group="ADX")
+diRatio       = input.float(1.2, "DI Ratio (FX only)", group="ADX")
+
+// === Gap Filter ===
+useGapFilter  = input.bool(true, "Use Gap Filter", group="Gap")
+maxGapPct     = input.float(3.0, "Max Gap %", group="Gap")
+
+// === Defense Layer ===
+useDefense    = input.bool(true, "Use Defense Layer", group="Defense")
+smaLong       = input.int(200, "Long SMA", group="Defense")
+volSpikeMult  = input.float(1.5, "Vol Spike Mult", group="Defense")
+
+// === Risk (롱) ===
+atrLen        = input.int(14, "ATR Length", group="Risk Long")
+slMult        = input.float(2.0, "Stop Loss (ATR x)", group="Risk Long")
+tpMult        = input.float(3.0, "Take Profit (ATR x)", group="Risk Long")
+riskPercent   = input.float(2.0, "Risk %", group="Risk Long")
+
+// === Pyramiding (롱) ===
+usePyramid    = input.bool(true, "Enable Pyramiding", group="Pyramid Long")
+pyramidATR    = input.float(0.5, "Pyramid ATR Interval", group="Pyramid Long")
+maxUnits      = input.int(4, "Max Units", group="Pyramid Long")
+
+// === Trailing Stop (롱) ===
+useTrailing   = input.bool(true, "Use Trailing Stop", group="Trailing Long")
+trailATR      = input.float(2.5, "Trail ATR Distance", group="Trailing Long")
+trailActivate = input.float(1.5, "Activate After ATR Profit", group="Trailing Long")
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                       숏 전용 설정 (NEW)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// === 숏 레짐 게이트 ===
+shortRegimeMinRisk = input.int(3, "최소 Risk Count", minval=2, maxval=5, group="Short Regime", tooltip="숏 진입 허용에 필요한 최소 리스크 신호 수 (2~3 권장)")
+useShortSupertrend = input.bool(true, "Supertrend 하락 필수", group="Short Regime")
+useShortADX        = input.bool(true, "ADX 추세 강도 필수", group="Short Regime")
+
+// === 숏 진입 트리거 ===
+shortTriggerCrash   = input.bool(true, "Crash Breakdown", group="Short Trigger", tooltip="Donchian 하방 돌파 시 진입")
+shortTriggerRetest  = input.bool(false, "Retest-Fail", group="Short Trigger", tooltip="EMA21 반등 실패 시 진입 (게이트 엄격하게)")
+
+// === 숏 리스크 (타이트하게) ===
+slShortATR    = input.float(1.6, "숏 Stop Loss (ATR x)", minval=0.5, maxval=3.0, group="Risk Short")
+tpShortATR    = input.float(2.0, "숏 Take Profit (ATR x)", minval=0.5, maxval=4.0, group="Risk Short")
+riskShortPct  = input.float(0.7, "숏 Risk %", minval=0.1, maxval=2.0, group="Risk Short")
+
+// === 숏 트레일링 ===
+useShortTrail       = input.bool(true, "숏 Trailing 사용", group="Trailing Short")
+trailShortATR       = input.float(1.2, "숏 Trail ATR", minval=0.5, maxval=3.0, group="Trailing Short")
+trailShortActivate  = input.float(1.0, "숏 Trail 활성화 ATR 이익", group="Trailing Short")
+
+// === 숏 피라미딩 (기본 비활성) ===
+useShortPyramid     = input.bool(false, "숏 Pyramiding 허용", group="Pyramid Short")
+shortPyramidMax     = input.int(0, "숏 최대 추가진입", minval=0, maxval=2, group="Pyramid Short")
+
+// === 숏 레짐 이탈 청산 ===
+shortRegimeExitEMA  = input.bool(true, "EMA55 회복 시 청산", group="Short Exit")
+shortRegimeExitST   = input.bool(true, "Supertrend 상승 시 청산", group="Short Exit")
+shortRegimeExitRisk = input.bool(true, "Risk Count 하락 시 청산", group="Short Exit")
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          CORE CALCULATIONS
+// ═══════════════════════════════════════════════════════════════════════════
+
+atr = ta.atr(atrLen)
+ema55 = ta.ema(close, trendEMA)
+ema21 = ta.ema(close, pullbackEMA)
+ema50 = ta.ema(close, 50)
+sma200 = ta.sma(close, smaLong)
+
+// ADX/DI
+[diPlus, diMinus, adxValue] = ta.dmi(adxLen, adxLen)
+
+// Gap Detection
+gapPct = math.abs((open - close[1]) / close[1] * 100)
+noGap = not useGapFilter or gapPct < maxGapPct
+
+// Donchian
+upperDC = ta.highest(high, donchianLen)
+lowerDC = ta.lowest(low, donchianLen)
+exitUpper = ta.highest(high, exitLen)
+exitLower = ta.lowest(low, exitLen)
+
+// Bollinger Bands
+bbBasis = ta.sma(close, bbLen)
+bbDev = ta.stdev(close, bbLen) * bbMult
+bbUpper = bbBasis + bbDev
+bbLower = bbBasis - bbDev
+
+// Keltner Channel
+kcBasis = ta.ema(close, kcLen)
+kcRange = ta.atr(kcLen) * kcMult
+kcUpper = kcBasis + kcRange
+kcLower = kcBasis - kcRange
+
+// Squeeze Detection
+squeeze = bbLower > kcLower and bbUpper < kcUpper
+squeezeCount = ta.barssince(not squeeze)
+squeezeLongEnough = squeezeCount >= squeezeBars
+squeezeOff = not squeeze
+squeezeFired = squeeze[1] and squeezeOff and squeezeLongEnough[1]
+
+// Inside Bar
+insideBar = high < high[1] and low > low[1]
+insideBarBreakUp = insideBar[1] and close > high[1]
+insideBarBreakDn = insideBar[1] and close < low[1]
+
+// Supertrend
+[st, stDir] = ta.supertrend(3.0, 10)
+stBearish = stDir > 0
+stBullish = stDir < 0
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          TREND & REGIME FILTERS
+// ═══════════════════════════════════════════════════════════════════════════
+
+isFX = assetType == "FX"
+effectiveSlMult = isFX ? slMult : slMult * 1.25
+
+bullTrend = not useTrendFilter or close > ema55
+bearTrend = not useTrendFilter or close < ema55
+adxOK = adxValue > adxThresh
+
+// DI Check
+longDIOK = isFX ? (diPlus > diMinus * diRatio) : (diPlus > diMinus)
+shortDIOK = isFX ? (diMinus > diPlus * diRatio) : (diMinus > diPlus)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                       DEFENSE LAYER (롱 보호)
+// ═══════════════════════════════════════════════════════════════════════════
+
+belowSMA200 = close < sma200
+atrMA = ta.sma(atr, 50)
+volSpike = atr > atrMA * volSpikeMult
+deathCross = ema50 < sma200
+donchianBreakdown = close < lowerDC[1]
+
+// Risk Count (5개)
+riskCount = (belowSMA200 ? 1 : 0) + (volSpike ? 1 : 0) + (stBearish ? 1 : 0) + (deathCross ? 1 : 0) + (donchianBreakdown ? 1 : 0)
+
+// Defense Levels (롱 보호)
+defenseActive = useDefense and riskCount >= 4
+caution = useDefense and riskCount >= 3
+
+// ═══════════════════════════════════════════════════════════════════════════
+//            숏 레짐 게이트 (NEW - 숏 진입 허용 조건)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// 구조적 하락 레짐
+shortRegimeStructure = belowSMA200 and (not useShortSupertrend or stBearish) and (not useShortADX or (adxOK and diMinus > diPlus))
+
+// 리스크 신호 충족
+shortRegimeRisk = riskCount >= shortRegimeMinRisk
+
+// 최종 숏 레짐 게이트 통과
+shortRegimeGate = shortRegimeStructure and shortRegimeRisk
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          LONG SIGNAL GENERATION (기존 유지)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// 1. Donchian Breakout
+donchianLong = useDonchian and high > upperDC[1] and bullTrend and adxOK and longDIOK and noGap
+
+// 2. Bollinger Squeeze Breakout
+squeezeLong = useSqueeze and squeezeFired and close > bbUpper[1] and bullTrend and noGap
+
+// 3. Pullback to EMA
+pullbackZoneLong = low < ema21 and low > ema21 - (atr * pullbackDepth)
+bounceUp = close > open and close > ema21
+pullbackLong = usePullback and pullbackZoneLong and bullTrend and ta.rising(ema55, 5) and (not pullbackBounce or bounceUp) and noGap
+
+// 4. Inside Bar Breakout
+ibLong = useInsideBar and insideBarBreakUp and bullTrend and adxOK and noGap
+
+// Combined Long Signal
+longSignal = (donchianLong or squeezeLong or pullbackLong or ibLong) and not defenseActive
+
+// ═══════════════════════════════════════════════════════════════════════════
+//       숏 SIGNAL GENERATION (NEW - 트리거 기반)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// 트리거 1: Crash Breakdown (Donchian 하방 돌파)
+crashBreakdown = shortTriggerCrash and low < lowerDC[1]
+
+// 트리거 2: Retest-Fail (EMA21 반등 실패)
+// 조건: 최근 붕괴 후, 고가가 EMA21 터치했으나 종가는 EMA21 아래 + 음봉
+recentBreakdown = ta.barssince(low < lowerDC[1]) <= 5
+retestFail = shortTriggerRetest and recentBreakdown and high > ema21 and close < ema21 and close < open
+
+// 숏 시그널 = 레짐 게이트 + (트리거 1 OR 트리거 2)
+shortSignal = shortRegimeGate and (crashBreakdown or retestFail) and noGap
+
+// Signal Type
+var string signalType = ""
+if donchianLong
+    signalType := "DC"
+if squeezeLong
+    signalType := "SQ"
+if pullbackLong
+    signalType := "PB"
+if ibLong
+    signalType := "IB"
+if crashBreakdown and shortRegimeGate
+    signalType := "CB"  // Crash Breakdown
+if retestFail and shortRegimeGate
+    signalType := "RF"  // Retest Fail
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          STATE & POSITION
+// ═══════════════════════════════════════════════════════════════════════════
+
+var float entryPrice = na
+var float lastPyramidPrice = na
+var float stopPrice = na
+var float tpPrice = na
+var float trailPrice = na
+var int pyramidCount = 0
+var bool trailingActive = false
+var int shortPyCount = 0  // 숏 피라미딩 카운트
+
+inLong = strategy.position_size > 0
+inShort = strategy.position_size < 0
+
+// Position Sizing (롱)
+dollarRisk = strategy.equity * riskPercent / 100
+stopDistance = atr * effectiveSlMult
+unitSize = stopDistance > 0 ? dollarRisk / stopDistance : 1
+
+// Position Sizing (숏 - 별도)
+dollarRiskShort = strategy.equity * riskShortPct / 100
+stopDistanceShort = atr * slShortATR
+unitSizeShort = stopDistanceShort > 0 ? dollarRiskShort / stopDistanceShort : 1
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          LONG ENTRIES (기존 유지)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Long Entry
+if longSignal and not inLong and not inShort and not caution
+    strategy.entry("Long", strategy.long, qty=unitSize, comment=signalType)
+    entryPrice := close
+    lastPyramidPrice := close
+    stopPrice := close - stopDistance
+    tpPrice := close + (atr * tpMult)
+    trailPrice := na
+    pyramidCount := 1
+    trailingActive := false
+
+// Pyramid Long
+if inLong and usePyramid and pyramidCount < maxUnits
+    pyramidTrigger = close >= lastPyramidPrice + (atr * pyramidATR)
+    if pyramidTrigger and longSignal
+        strategy.entry("Long+" + str.tostring(pyramidCount), strategy.long, qty=unitSize, comment="+" + signalType)
+        pyramidCount := pyramidCount + 1
+        lastPyramidPrice := close
+        stopPrice := math.max(stopPrice, close - stopDistance)
+        tpPrice := close + (atr * tpMult)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                       SHORT ENTRIES (NEW)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Short Entry - 레짐 게이트 통과 + 트리거 발생
+if shortSignal and not inShort and not inLong
+    strategy.entry("Short", strategy.short, qty=unitSizeShort, comment=signalType)
+    entryPrice := close
+    lastPyramidPrice := close
+    stopPrice := close + stopDistanceShort
+    tpPrice := close - (atr * tpShortATR)
+    trailPrice := na
+    shortPyCount := 1
+    trailingActive := false
+
+// Short Pyramid (기본 비활성, 크래시 연속 시에만)
+if inShort and useShortPyramid and shortPyCount < shortPyramidMax + 1
+    // 오직 Crash Breakdown 연속 발생 시에만
+    shortPyramidTrigger = crashBreakdown and close < lastPyramidPrice - (atr * 0.5)
+    if shortPyramidTrigger and shortRegimeGate
+        strategy.entry("Short+" + str.tostring(shortPyCount), strategy.short, qty=unitSizeShort * 0.5, comment="+CB")  // 절반 사이즈
+        shortPyCount := shortPyCount + 1
+        lastPyramidPrice := close
+        stopPrice := math.min(stopPrice, close + stopDistanceShort)
+        tpPrice := close - (atr * tpShortATR)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          TRAILING STOP (롱)
+// ═══════════════════════════════════════════════════════════════════════════
+
+if useTrailing and inLong
+    profitATR = (close - entryPrice) / atr
+    if profitATR >= trailActivate
+        trailingActive := true
+    if trailingActive
+        newTrail = close - (atr * trailATR)
+        trailPrice := na(trailPrice) ? newTrail : math.max(trailPrice, newTrail)
+        stopPrice := math.max(stopPrice, trailPrice)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                       TRAILING STOP (숏) - 타이트하게
+// ═══════════════════════════════════════════════════════════════════════════
+
+if useShortTrail and inShort
+    profitATR = (entryPrice - close) / atr
+    if profitATR >= trailShortActivate
+        trailingActive := true
+    if trailingActive
+        newTrail = close + (atr * trailShortATR)
+        trailPrice := na(trailPrice) ? newTrail : math.min(trailPrice, newTrail)
+        stopPrice := math.min(stopPrice, trailPrice)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          DEFENSE ACTIONS (롱만)
+// ═══════════════════════════════════════════════════════════════════════════
+
+if inLong and defenseActive
+    strategy.close_all(comment="DEF EXIT")
+    entryPrice := na
+    stopPrice := na
+    tpPrice := na
+    trailPrice := na
+    pyramidCount := 0
+    trailingActive := false
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          LONG EXITS (기존 유지)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Stop Loss
+if inLong and low <= stopPrice
+    strategy.close_all(comment=trailingActive ? "TRAIL" : "SL")
+    entryPrice := na
+    pyramidCount := 0
+    trailingActive := false
+
+// Take Profit
+if inLong and high >= tpPrice and not trailingActive
+    strategy.close_all(comment="TP")
+    entryPrice := na
+    pyramidCount := 0
+
+// Exit Channel
+if inLong and useExitChannel and low < exitLower[1]
+    strategy.close_all(comment="CH Exit")
+    entryPrice := na
+    pyramidCount := 0
+    trailingActive := false
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                       SHORT EXITS (NEW - 빠른 청산)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// 하드 스톱
+if inShort and high >= stopPrice
+    strategy.close_all(comment=trailingActive ? "TRAIL" : "SL")
+    entryPrice := na
+    shortPyCount := 0
+    trailingActive := false
+
+// 이익 실현 (짧게)
+if inShort and low <= tpPrice and not trailingActive
+    strategy.close_all(comment="TP")
+    entryPrice := na
+    shortPyCount := 0
+
+// Exit Channel
+if inShort and useExitChannel and high > exitUpper[1]
+    strategy.close_all(comment="CH Exit")
+    entryPrice := na
+    shortPyCount := 0
+    trailingActive := false
+
+// ═══════════════════════════════════════════════════════════════════════════
+//         레짐 이탈 청산 (NEW - 숏의 핵심 안정성)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// 레짐 조건 해제 시 즉시 숏 청산
+regimeExitEMA = shortRegimeExitEMA and close > ema55  // 추세 회복
+regimeExitST = shortRegimeExitST and stBullish          // Supertrend 상승 전환
+regimeExitRisk = shortRegimeExitRisk and riskCount < shortRegimeMinRisk  // 리스크 해소
+
+shortRegimeExit = regimeExitEMA or regimeExitST or regimeExitRisk
+
+if inShort and shortRegimeExit
+    exitComment = regimeExitEMA ? "REG:EMA" : regimeExitST ? "REG:ST" : "REG:RISK"
+    strategy.close_all(comment=exitComment)
+    entryPrice := na
+    shortPyCount := 0
+    trailingActive := false
+
+// ═══════════════════════════════════════════════════════════════════════════
+//                          ALERTS
+// ═══════════════════════════════════════════════════════════════════════════
+
+alertcondition(longSignal, "Long Signal", "🟢 LONG: {{ticker}} [{{interval}}]")
+alertcondition(shortSignal, "Short Signal (Regime)", "🔴 SHORT (REGIME): {{ticker}} [{{interval}}]")
+alertcondition(shortRegimeGate and not shortRegimeGate[1], "Short Gate Open", "🚨 SHORT GATE OPEN: {{ticker}}")
+alertcondition(squeezeFired, "Squeeze Fire", "💥 Squeeze Released! {{ticker}}")
+alertcondition(defenseActive and not defenseActive[1], "Defense ON", "🛡️ DEFENSE MODE: {{ticker}}")
+alertcondition(trailingActive and not trailingActive[1], "Trail Active", "📈 Trailing Stop Activated: {{ticker}}")
+alertcondition(shortRegimeExit and inShort[1], "Short Regime Exit", "⚠️ SHORT REGIME EXIT: {{ticker}}")
